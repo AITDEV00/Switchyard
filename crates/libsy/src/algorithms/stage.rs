@@ -479,11 +479,17 @@ mod tests {
 
     #[tokio::test]
     async fn cache_feedback_uses_the_served_model_and_session() -> Result<()> {
+        use crate::algorithms::util::{stage::score_signal, tool_signals::ToolSignals};
+
+        let confidence =
+            score_signal(&ToolSignals::from_request(&production_request(), None)).confidence;
+        let weight = 0.25;
+        let threshold = confidence - weight;
         let mut config = config();
-        config.cache_weight = 1.0;
+        config.cache_weight = weight;
+        config.confidence_threshold = threshold;
         config.capable_hold_turns = 0;
         let router = Arc::new(StageRouter::new(config)?);
-        let recorder = Arc::new(Recorder::default());
         let models = crate::RuntimeModels::new(runtime_models()).with_provider_models(
             [
                 ("weak".into(), "cold".into()),
@@ -493,33 +499,51 @@ mod tests {
         );
         let prices = switchyard_costs::Pricing::parse(br#"{"prices":[{"models":["cold","warm"],"input":10,"cache_read":0,"cache_write":10,"output":10}]}"#).unwrap();
         models.set_pricing(Arc::new(prices));
+        let models = Arc::new(models);
         let run = |request| {
-            test_drive_with_models(router.clone(), request, models.clone(), recorder.serve())
+            crate::drive(router.clone(), request, models.clone(), |_| async {
+                panic!("a scored turn should not call a judge")
+            })
         };
-        assert!(router.tracks_usage(&production_request()));
-        for (model, cached) in [("cold", 0), ("warm", 90)] {
-            assert_eq!(run(production_request()).await?.0.as_str(), "weak");
-            let usage = switchyard_protocol::Usage {
-                input_tokens: Some(100 - cached),
-                cache: switchyard_protocol::Usage::cache_details(Some(cached), None),
-                ..Default::default()
-            };
+        let usage = |cached| switchyard_protocol::Usage {
+            input_tokens: Some(100 - cached),
+            cache: switchyard_protocol::Usage::cache_details(Some(cached), None),
+            ..Default::default()
+        };
+        for (model, cached) in [("cold", 0), ("warm", 100)] {
+            assert_eq!(
+                run(production_request())
+                    .await?
+                    .selected_model_id()?
+                    .as_str(),
+                "weak"
+            );
             router
-                .observe_usage("session-1", None, &model.into(), Some(&usage))
+                .observe_usage("session-1", None, &model.into(), Some(&usage(cached)))
                 .await;
         }
-        // The host reported a fallback to warm, though Stage had selected cold.
-        assert_eq!(run(production_request()).await?.0.as_str(), "strong");
+        // Stage picked cold, but the fallback to warm served the whole prompt from cache.
+        // A discount that takes the score exactly to the threshold keeps warm.
+        let stayed = run(production_request()).await?;
+        assert_eq!(stayed.selected_model_id()?.as_str(), "strong");
+        let evidence = stayed.metadata.unwrap().evidence.unwrap();
+        assert_eq!(evidence["source"], "cache_stay");
+        assert_eq!(evidence["cache"]["adjusted_switch_confidence"], threshold);
         let mut other = production_request();
         other.metadata.as_mut().unwrap().session_id = Some("other".into());
-        assert_eq!(run(other).await?.0.as_str(), "weak");
+        assert_eq!(run(other).await?.selected_model_id()?.as_str(), "weak");
         let mut child = production_request();
         child.metadata.as_mut().unwrap().agent_id = Some("child".into());
-        assert_eq!(run(child).await?.0.as_str(), "weak");
+        assert_eq!(run(child).await?.selected_model_id()?.as_str(), "weak");
         router
-            .observe_usage("session-1", None, &"warm".into(), None)
+            .observe_usage("session-1", None, &"warm".into(), Some(&usage(0)))
             .await;
-        assert_eq!(run(production_request()).await?.0.as_str(), "weak");
+        let switched = run(production_request()).await?;
+        assert_eq!(switched.selected_model_id()?.as_str(), "weak");
+        let evidence = switched.metadata.unwrap().evidence.unwrap();
+        assert_eq!(evidence["source"], "dimensions");
+        let adjusted = evidence["confidence"].as_f64().unwrap();
+        assert!(threshold < adjusted && adjusted < confidence);
         Ok(())
     }
 

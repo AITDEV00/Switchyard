@@ -2625,6 +2625,94 @@ confidence_threshold = 0.5
     Ok(())
 }
 
+#[tokio::test]
+async fn stage_cache_weight_can_keep_a_cheaper_warm_model_after_recovery() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let dir = tempfile::tempdir()?;
+    let prices = dir.path().join("prices.json");
+    std::fs::write(
+        &prices,
+        r#"{
+            "cache/planner":{"input":1,"cache_read":0.01,"cache_write":1,"output":1},
+            "cache/editor":{"input":0.8,"cache_read":0.8,"cache_write":0.8,"output":1}
+        }"#,
+    )?;
+    let tool_result = |name: &str, text: &str| {
+        json!([
+            {"role":"user","content":"fix the build"},
+            {"role":"assistant","tool_calls":[{"id":"call","type":"function",
+                "function":{"name":name,"arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call","content":text}
+        ])
+    };
+    for (weight, last_model) in [(0, "cache/editor"), (1, "cache/planner")] {
+        let state = load_test_config(&format!(
+            r#"
+schema_version = 1
+[llm_clients.local]
+format = "openai_chat"
+base_url = "{}"
+[targets]
+planner = {{ id = "cache/planner", llm_client = "local" }}
+editor = {{ id = "cache/editor", llm_client = "local" }}
+[routes.stage]
+id = "stage"
+type = "stage_router"
+capable_target = "planner"
+efficient_target = "editor"
+picker = "efficient_first"
+confidence_threshold = 0.5
+capable_hold_turns = 0
+cache_weight = {weight}
+"#,
+            upstream.base_url,
+        ))?;
+        let app = build_switchyard_router(
+            state
+                .with_routing_log(dir.path().join(format!("route-{weight}.jsonl")))?
+                .with_pricing_file(&prices)?,
+        );
+        for (messages, model, stream) in [
+            (
+                json!([{"role":"user","content":"fix the build"}]),
+                "cache/editor",
+                false,
+            ),
+            (
+                tool_result("Bash", "fatal runtime error: out of memory"),
+                "cache/planner",
+                true,
+            ),
+            (tool_result("write_file", "file written"), last_model, false),
+        ] {
+            let response = send_with_headers(
+                &app,
+                "POST",
+                "/v1/chat/completions",
+                Some(json!({"model":"stage","messages":messages,"stream":stream})),
+                &[("x-switchyard-session-id", "cache-demo")],
+            )
+            .await?;
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.headers["x-model-router-selected-model"], model);
+            if stream {
+                assert!(response.text()?.contains("[DONE]"));
+            } else {
+                assert_eq!(response.json()?["model"], model);
+            }
+        }
+        if weight > 0 {
+            let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+            assert_eq!(
+                stats["algorithm_stats"]["stage_router"]["routing_decisions"]["cache_stay"]["targets"]
+                    ["cache/planner"],
+                1
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Anthropic failure flags must affect routing before translating to Responses.
 #[tokio::test]
 async fn stage_route_honors_anthropic_tool_result_errors() -> TestResult {

@@ -234,6 +234,37 @@ default-efficient, and signal-selected capable decisions. Choose the threshold
 that gives the routing split you want, then validate it on the same sample before
 running the full task set.
 
+## Cache-aware switches
+
+The model with the lower price for new input is not always cheaper for the next call.
+For example, during a long coding session, staying on the current model may let the
+provider charge most of the conversation at its cache-read rate. Conversely, if the
+other model's ordinary input is cheaper even than a cache read on the current model,
+losing a cache hit is not a reason to stay.
+The comparison includes ordinary price differences: it can favor staying even
+if both providers report zero cache reads.
+
+Set `cache_weight` on a Stage route to a value between `0` and `1`. The default,
+`0`, leaves routing unchanged. With a positive weight, Stage first scores the tool
+signals as usual. Only when that score selects a different tier does Stage compare
+the estimated input cost of the two models. If staying is cheaper, it subtracts
+`cache_weight × (switch_cost − stay_cost) / switch_cost` from the switch confidence.
+At or below the existing confidence threshold, it stays and reports `cache_stay`.
+Otherwise the switch proceeds. This rule does not change holds, hard recovery
+overrides, classifier verdicts, picker defaults, or backend fallback.
+
+Use a stable session ID and distinct IDs for distinct sessions. Stage tracks up
+to eight completed answers per provider model ID for each agent in the session.
+Two deployments with the same model ID share those observations, even if their
+caches are separate. For the current model Stage uses only
+consecutive-model calls if at least two such observations are in the window;
+otherwise it uses all available observations. For the proposed model it uses the
+whole window. Stage weights the cache-read share by token count and prices the
+remaining input at the ordinary rate. This estimates the cost of the same prompt
+on either model; it does not predict output, separate cache-write fees, or how
+much of the prefix the provider still has. Missing usage or prices for either model
+leave the decision unchanged. A reported cache-read count of zero is valid evidence.
+
 ## Route configuration
 
 ### Knob reference
@@ -249,6 +280,7 @@ required columns.
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
+| `cache_weight` | `0.0` | Lets expected input savings discourage a scored switch. See [Cache-aware switches](#cache-aware-switches). |
 | `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
@@ -471,6 +503,7 @@ the `stage router override` log line carries it for overrides:
 | `capable_hold` | A hold or pin kept this turn on capable. Any switch to capable can start it; signal-driven capable decisions also start finite holds. |
 | `efficient_hold` | A configured hold or pin kept this turn on the efficient tier. |
 | `dimensions` | The signed score fell outside the ambiguous band and selected a tier. |
+| `cache_stay` | The score selected a different tier, but the estimated input savings kept the request on the model that last served this agent. |
 | `ambiguous` | The signed score stayed inside the band. This label never reaches `/v1/stats` or the logs: the turn continues to the classifier or the picker default, and that later source is recorded. |
 | `llm-classifier` | The signals were ambiguous and the classifier returned a usable verdict. |
 | `fall_open` | The signal scorer abstained and the classifier was absent or could not decide, so the picker default was used. |
