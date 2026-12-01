@@ -15,9 +15,9 @@ use libsy::{
     CompositeRouter, CustomClassifierConfig, CustomClassifierPolicy, DEFAULT_UNMATCHED_STEPS,
     DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig, EscalationJudgeConfig,
     GateTrigger, HandoffNoteConfig, LlmCapabilityConfig, LlmClassifierConfig, LlmFallback,
-    LlmTaskClassifier, Noop, Passthrough, PickerMode, Random, RuntimeModels, StageRouter,
-    StageRouterConfig, SubagentRouter, SubagentRouterConfig, TaskClassifierConfig, ToolSemantics,
-    Vgr, VgrConfig,
+    LlmTaskClassifier, Noop, Passthrough, PickerMode, Random, RuntimeModels, StageReview,
+    StageReviewConfig, StageRouter, StageRouterConfig, SubagentRouter, SubagentRouterConfig,
+    TaskClassifierConfig, ToolSemantics, Vgr, VgrConfig,
 };
 use serde::Deserialize;
 use strum_macros::IntoStaticStr;
@@ -425,6 +425,47 @@ pub enum AlgorithmSpec {
         /// Judge consulted for turns the tool signals cannot decide.
         #[serde(default)]
         classifier: Option<StageClassifierConfig>,
+        /// Separate policy for delegated sub-agent work.
+        #[serde(default)]
+        subagents: Option<SubagentRouteConfig>,
+    },
+    /// A stage router that also shows the efficient tier's terminal turns to
+    /// a deep-review judge before the caller sees them.
+    StageReview {
+        capable_target: String,
+        efficient_target: String,
+        #[serde(default)]
+        capable_first_threshold: f64,
+        #[serde(flatten)]
+        settings: StageSettingsConfig,
+        /// Tier to use when the signals are not confident.
+        picker: PickerMode,
+        /// Judge consulted for turns the tool signals cannot decide.
+        #[serde(default)]
+        classifier: Option<StageClassifierConfig>,
+        /// Deep reviewer for the efficient tier's terminal turns. Never a
+        /// routing destination.
+        reviewer_target: String,
+        /// Replaces the built-in APPROVE/NEEDS_DEEPER_REASONING reviewer prompt.
+        #[serde(default)]
+        reviewer_system_prompt: Option<String>,
+        /// Deep reviews one session may spend.
+        #[serde(default = "default_max_reviews")]
+        max_reviews: u32,
+        /// Most output tokens one deep review may use.
+        #[serde(default = "default_review_max_tokens")]
+        review_max_tokens: u64,
+        /// Sampling temperature for deep reviews. Left off the request when unset.
+        #[serde(default)]
+        review_temperature: Option<f64>,
+        /// Size cap on the transcript sent to the reviewer. Longer transcripts
+        /// are trimmed from the middle.
+        #[serde(default = "default_transcript_max_chars")]
+        review_transcript_max_chars: usize,
+        /// Lets the buffered candidate through when the reviewer fails, instead
+        /// of erroring.
+        #[serde(default = "default_fail_open")]
+        review_fail_open: bool,
         /// Separate policy for delegated sub-agent work.
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
@@ -914,6 +955,7 @@ impl AlgorithmSpec {
         let subagents = match &mut restricted {
             Self::Passthrough { subagents, .. }
             | Self::StageRouter { subagents, .. }
+            | Self::StageReview { subagents, .. }
             | Self::Composite { subagents, .. } => subagents.as_mut(),
             _ => None,
         };
@@ -965,7 +1007,7 @@ impl AlgorithmSpec {
                 Some((classifier.target.as_str(), classifier.decision.as_ref())),
                 [efficient.as_deref(), capable.as_deref()],
             ),
-            Self::StageRouter { classifier, .. } => (
+            Self::StageRouter { classifier, .. } | Self::StageReview { classifier, .. } => (
                 classifier
                     .as_ref()
                     .map(|c| (c.target.as_str(), c.decision.as_ref())),
@@ -996,6 +1038,10 @@ impl AlgorithmSpec {
                 infer(&config.classifier_target, &mut config.decision);
             }
             Self::StageRouter {
+                classifier: Some(classifier),
+                ..
+            }
+            | Self::StageReview {
                 classifier: Some(classifier),
                 ..
             } => classifier.infer_decision(&mut infer),
@@ -1066,6 +1112,12 @@ impl AlgorithmSpec {
                     .unwrap_or_default(),
             },
             Self::StageRouter {
+                capable_target,
+                efficient_target,
+                subagents,
+                ..
+            }
+            | Self::StageReview {
                 capable_target,
                 efficient_target,
                 subagents,
@@ -1146,6 +1198,18 @@ impl AlgorithmSpec {
             Self::StageRouter { .. } | Self::Composite { .. } => {
                 names.extend(self.classifier_targets().map(|(target, _)| target));
             }
+            Self::StageReview {
+                reviewer_target,
+                classifier,
+                ..
+            } => {
+                names.extend(
+                    classifier
+                        .as_ref()
+                        .map(|classifier| classifier.target.as_str()),
+                );
+                names.push(reviewer_target.as_str());
+            }
             Self::Advisor { advisor_target, .. } => names.push(advisor_target),
             Self::Vgr { config } => {
                 names.extend(config.judge_target.as_deref());
@@ -1163,6 +1227,13 @@ impl AlgorithmSpec {
             ..
         }
         | Self::Composite {
+            subagents: Some(subagents),
+            ..
+        } = self
+        {
+            names.extend(subagents.judge_target_names());
+        }
+        if let Self::StageReview {
             subagents: Some(subagents),
             ..
         } = self
@@ -1204,6 +1275,24 @@ impl AlgorithmSpec {
                 }
                 models
             }
+            Self::StageReview {
+                capable_target,
+                efficient_target,
+                reviewer_target,
+                ..
+            } => category_models([
+                (Category::Capable, vec![capable_target.clone()]),
+                (Category::Efficient, vec![efficient_target.clone()]),
+                (
+                    Category::Any,
+                    vec![capable_target.clone(), efficient_target.clone()],
+                ),
+                // The consult and the revision read the Judge group's first
+                // model, so the reviewer must lead it. A stage classifier
+                // resolves its own judge through its target override and
+                // never reads this group.
+                (Category::Judge, vec![reviewer_target.clone()]),
+            ]),
             Self::Auto {
                 capable_target,
                 efficient_target,
@@ -1266,6 +1355,7 @@ impl AlgorithmSpec {
         let subagents = match self {
             Self::Passthrough { subagents, .. }
             | Self::StageRouter { subagents, .. }
+            | Self::StageReview { subagents, .. }
             | Self::Composite { subagents, .. } => subagents.as_ref(),
             _ => None,
         };
@@ -1295,6 +1385,14 @@ impl AlgorithmSpec {
                 advisor_target,
                 ..
             } => Some((executor_target, advisor_target)),
+            // The gate serves the efficient tier's candidate during routing, so
+            // its configured system prompt must reach that call; the reviewer
+            // never answers.
+            Self::StageReview {
+                efficient_target,
+                reviewer_target,
+                ..
+            } => Some((efficient_target, reviewer_target)),
             Self::Vgr { config } => Some((
                 &config.efficient_target,
                 config
@@ -1959,6 +2057,74 @@ fn build_algorithm(
             let parent: Arc<dyn Algorithm> = Arc::new(algorithm);
             attach_subagent_router(route_name, parent, subagents.as_ref(), targets)
         }
+        AlgorithmSpec::StageReview {
+            capable_target,
+            efficient_target,
+            capable_first_threshold,
+            settings,
+            picker,
+            classifier,
+            reviewer_target,
+            reviewer_system_prompt,
+            max_reviews,
+            review_max_tokens,
+            review_temperature,
+            review_transcript_max_chars,
+            review_fail_open,
+            subagents,
+        } => {
+            if matches!(picker, PickerMode::CapableFirst) {
+                tracing::warn!(
+                    "stage_review route {route_name} uses the experimental \"capable_first\" picker. Use \"efficient_first\" by default or calibrate confidence_threshold for your model pair and workload."
+                );
+            }
+            warn_identical_tiers(route_name, capable_target, efficient_target);
+            if reviewer_target == efficient_target || reviewer_target == capable_target {
+                return Err(AlgorithmConfigError::new(format!(
+                    "stage_review route {route_name}: reviewer_target must be a separate review target, not a tier"
+                )));
+            }
+            if *max_reviews == 0 {
+                return Err(AlgorithmConfigError::new(format!(
+                    "stage_review route {route_name}: max_reviews must be at least 1"
+                )));
+            }
+            let threshold = settings.confidence_threshold.ok_or_else(|| {
+                AlgorithmConfigError::new(format!(
+                    "stage_review route {route_name}: confidence_threshold is required"
+                ))
+            })?;
+            let mut stage = settings.stage_config(settings, *picker, threshold);
+            stage.capable_first_threshold = *capable_first_threshold;
+            // The stage classifier is called through its own target, so it is
+            // not a routing destination and stays out of the tier pair.
+            stage.llm_fallback = classifier
+                .as_ref()
+                .map(|classifier| {
+                    classifier.stage_fallback(route_name, capable_target, efficient_target, targets)
+                })
+                .transpose()?;
+            // Resolving the reviewer validates the target exists; the consult
+            // itself reads it from the runtime Judge group.
+            resolve_target_model_id(route_name, reviewer_target, targets)?;
+            let mut config = StageReviewConfig::over(stage);
+            if let Some(prompt) = reviewer_system_prompt {
+                config.reviewer_system_prompt = prompt.clone();
+            }
+            config.max_reviews = *max_reviews;
+            config.review_max_tokens = *review_max_tokens;
+            config.review_temperature = *review_temperature;
+            config.transcript_max_chars = *review_transcript_max_chars;
+            config.fail_open = *review_fail_open;
+            let algorithm = StageReview::new(config).map_err(|error| {
+                AlgorithmConfigError::with_source(
+                    format!("stage_review route {route_name}: {error}"),
+                    error,
+                )
+            })?;
+            let parent: Arc<dyn Algorithm> = Arc::new(algorithm);
+            attach_subagent_router(route_name, parent, subagents.as_ref(), targets)
+        }
         AlgorithmSpec::Auto {
             capable_target,
             efficient_target,
@@ -2181,6 +2347,10 @@ const fn default_max_reviews() -> u32 {
 
 const fn default_advisor_max_tokens() -> u64 {
     2048
+}
+
+const fn default_review_max_tokens() -> u64 {
+    8192
 }
 
 const fn default_transcript_max_chars() -> usize {

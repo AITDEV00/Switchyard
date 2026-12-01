@@ -525,6 +525,43 @@ other than `capability` are rejected on a `stage_router` route with
 `classifier.mode = "capability"` is accepted and changes nothing. Use a
 [composite](#composite) route for a custom judge.
 
+### `stage_review`
+
+A `stage_router` whose efficient tier's terminal turns are shown to a deep
+reviewer before the caller sees them. The cascade, tiers, holds, and optional
+`classifier` behave exactly as in `stage_router`. The gate touches one narrow
+case: a terminal turn (no tool calls) routed to the efficient tier. That turn
+is buffered and shown to the reviewer with a bounded transcript. `APPROVE`
+replays the buffered candidate byte for byte. `NEEDS_DEEPER_REASONING` replaces
+it with one bounded reviewer synthesis; the revision is never re-reviewed.
+Capable-tier turns, tool-call turns, turns without a session ID, and sessions
+past `max_reviews` pass through untouched.
+
+| Key | Required | Default | Meaning |
+|---|:---:|---|---|
+| `capable_target` | Yes | — | Capable tier. |
+| `efficient_target` | Yes | — | Efficient tier. |
+| `picker` | Yes | — | Tier used when the signals are not confident. Same semantics as `stage_router`. |
+| `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. |
+| `capable_first_threshold` | No | `0.0` | Same as `stage_router`; no effect on a standalone route. |
+| `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
+| `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. The gate serves the efficient candidate during routing, so this prompt reaches the candidate call. |
+| `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
+| `compaction_override` | No | `true` | Same as `stage_router`. |
+| `capable_hold_turns` | No | `2` | Same as `stage_router`. |
+| `efficient_hold_turns` | No | `0` | Same as `stage_router`. |
+| `tool_semantics.*` | No | `[]` | Same as `stage_router`. |
+| `handoff_notes` | No | unset | Same as `stage_router`. |
+| `classifier` | No | unset | Same `stage_router` judge table. Consulted on ambiguous turns; never reads the reviewer. |
+| `reviewer_target` | Yes | — | Deep reviewer for the efficient tier's terminal turns. Not a routing destination; must not name a tier target. |
+| `reviewer_system_prompt` | No | packaged prompt | Replaces the built-in APPROVE/NEEDS_DEEPER_REASONING reviewer prompt. |
+| `max_reviews` | No | `1` | Deep reviews one session may spend. A spent budget is a pure passthrough. Must be at least `1`. |
+| `review_max_tokens` | No | `8192` | Cap on the reviewer's output tokens per consult and per revision. |
+| `review_temperature` | No | unset | Sampling temperature for the consult. Left off the request when unset. |
+| `review_transcript_max_chars` | No | `200000` | Character budget on the serialized transcript sent to the reviewer. Longer transcripts are trimmed from the middle. |
+| `review_fail_open` | No | `true` | When `true`, reviewer errors and unparseable verdicts release the buffered candidate. When `false`, they stop the request. |
+| `subagents` | No | unset | Same as `stage_router`. |
+
 ### `auto`
 
 `auto` is a preset. It builds a `stage_router` route with fixed settings and no

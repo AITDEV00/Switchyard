@@ -138,6 +138,7 @@ impl Classifier for FallOpen {
 }
 
 /// The capability judge a stage router falls through to.
+#[derive(Clone, Debug)]
 pub struct LlmFallback {
     /// Overrides the runtime judge for this stage configuration.
     pub target: Option<switchyard_protocol::ModelId>,
@@ -150,6 +151,8 @@ pub struct LlmFallback {
 }
 
 /// How a stage router scores turns, and what it hands the model it picks.
+/// Cloned by compositions that wrap the cascade (`CompositeRouter`, `stage_review`).
+#[derive(Clone, Debug)]
 pub struct StageRouterConfig {
     /// Tier a turn falls open to when the scorer is not confident.
     pub mode: PickerMode,

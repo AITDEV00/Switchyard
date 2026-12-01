@@ -8,9 +8,9 @@ use switchyard_protocol::{AggLlmResponse, Message};
 use super::turn::visible_text;
 
 /// Splices the two surviving ends of an over-cap transcript.
-pub(super) const TRUNCATION_MARKER: &str = "\n...<middle of the conversation truncated>...\n";
+pub(crate) const TRUNCATION_MARKER: &str = "\n...<middle of the conversation truncated>...\n";
 /// Stands in for a terminal turn with no reviewable text at all.
-pub(super) const NO_TEXT_PLACEHOLDER: &str = "(no text)";
+pub(crate) const NO_TEXT_PLACEHOLDER: &str = "(no text)";
 /// Anchored verdict parse: optional wrapper characters and an optional
 /// "(final) verdict:" label, then APPROVE or REDO as the first real word.
 /// Anchoring matters — an unanchored scan turns "I cannot approve this —
@@ -19,7 +19,7 @@ pub(super) const VERDICT_PATTERN: &str =
     r#"(?i)^[\s*_#>"'(\[`]*(?:(?:final\s+)?verdict\s*:\s*[\s*_#>"'(\[`]*)?(APPROVE|REDO)\b"#;
 
 /// Advisor verdict on one terminal turn.
-pub(super) enum Verdict {
+pub(crate) enum Verdict {
     Approve,
     Redo { plan: String },
 }
@@ -32,7 +32,7 @@ pub(super) enum Verdict {
 /// is appended uncapped. `cap` is the route's `transcript_max_chars`: a
 /// character budget on the serialized JSON (~4 chars per token, so the 200k
 /// default is ~50k tokens of advisor input).
-pub(super) fn review_transcript(
+pub(crate) fn review_transcript(
     messages: &[Message],
     review_tail: Option<&str>,
     cap: usize,
@@ -48,7 +48,7 @@ pub(super) fn review_transcript(
 /// Keeps the first `cap / 4` and last `cap - cap / 4` characters of an
 /// over-cap string, splicing [`TRUNCATION_MARKER`] between them. Boundaries
 /// are computed per character so multi-byte text never splits a code point.
-pub(super) fn middle_drop(text: String, cap: usize) -> String {
+pub(crate) fn middle_drop(text: String, cap: usize) -> String {
     let total = text.chars().count();
     if total <= cap {
         return text;
@@ -73,7 +73,7 @@ pub(super) fn middle_drop(text: String, cap: usize) -> String {
 }
 
 /// Text of the advisor's reply: all text blocks across outputs, trimmed.
-pub(super) fn advisor_reply_text(agg: &AggLlmResponse) -> String {
+pub(crate) fn advisor_reply_text(agg: &AggLlmResponse) -> String {
     visible_text(agg).unwrap_or_default().trim().to_string()
 }
 
@@ -81,7 +81,7 @@ pub(super) fn advisor_reply_text(agg: &AggLlmResponse) -> String {
 /// verdict token with leading separators stripped; an empty plan falls back
 /// to the whole reply so the executor still gets actionable feedback. `None`
 /// means the reply led with prose and cannot be trusted as a verdict.
-pub(super) fn parse_verdict(verdict_re: &regex::Regex, reply: &str) -> Option<Verdict> {
+pub(crate) fn parse_verdict(verdict_re: &regex::Regex, reply: &str) -> Option<Verdict> {
     let reply = reply.trim();
     let captures = verdict_re.captures(reply)?;
     let token = captures.get(1)?;

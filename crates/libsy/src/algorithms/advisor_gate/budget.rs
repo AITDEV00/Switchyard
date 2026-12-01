@@ -22,7 +22,7 @@ const MAX_TRACKED_SCOPES: usize = 1_024;
 
 /// Review budget scope; resolution and precedence live in [`budget_scope`].
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub(super) enum ScopeKey {
+pub(crate) enum ScopeKey {
     Instance,
     Client(String),
     Session(String),
@@ -44,14 +44,14 @@ struct GateState {
 }
 
 /// Per-scope review budget plus the stall checkpoint's per-conversation latch.
-pub(super) struct ReviewBudget {
+pub(crate) struct ReviewBudget {
     max_reviews: u32,
     state: Mutex<GateState>,
 }
 
 impl ReviewBudget {
     /// A fresh ledger allowing `max_reviews` reviews per scope.
-    pub(super) fn new(max_reviews: u32) -> Self {
+    pub(crate) fn new(max_reviews: u32) -> Self {
         Self {
             max_reviews,
             state: Mutex::new(GateState::default()),
@@ -59,7 +59,7 @@ impl ReviewBudget {
     }
 
     /// Whether the scope's budget or failure cap is spent; logs once per scope.
-    pub(super) fn check_exhausted(&self, scope: &ScopeKey) -> bool {
+    pub(crate) fn check_exhausted(&self, scope: &ScopeKey) -> bool {
         let mut state = self.state.lock();
         let Some(entry) = state.scopes.get_mut(scope) else {
             return false;
@@ -79,7 +79,7 @@ impl ReviewBudget {
 
     /// Atomically re-checks exhaustion and reserves one review, so concurrent
     /// same-scope requests cannot overdraw `max_reviews`.
-    pub(super) fn try_reserve(&self, scope: &ScopeKey) -> bool {
+    pub(crate) fn try_reserve(&self, scope: &ScopeKey) -> bool {
         let mut state = self.state.lock();
         if state.scopes.len() >= MAX_TRACKED_SCOPES && !state.scopes.contains_key(scope) {
             let evict = state
@@ -102,7 +102,7 @@ impl ReviewBudget {
 
     /// Returns a reserved review after a failed consult and counts the
     /// failure (fail-open and fail-closed paths alike).
-    pub(super) fn refund_failure(&self, scope: &ScopeKey) {
+    pub(crate) fn refund_failure(&self, scope: &ScopeKey) {
         let mut state = self.state.lock();
         let entry = state.scopes.entry(scope.clone()).or_default();
         entry.reviews = entry.reviews.saturating_sub(1);
@@ -110,7 +110,7 @@ impl ReviewBudget {
     }
 
     /// Drops a completed session's ledger entry; the instance scope persists.
-    pub(super) fn evict_scope(&self, scope: &ScopeKey) {
+    pub(crate) fn evict_scope(&self, scope: &ScopeKey) {
         if *scope == ScopeKey::Instance {
             return;
         }
@@ -142,7 +142,7 @@ impl ReviewBudget {
 
 /// Resolves the review budget scope: the benchmark harness header, then the
 /// host-resolved session id, then one shared instance scope.
-pub(super) fn budget_scope(request: &Request) -> ScopeKey {
+pub(crate) fn budget_scope(request: &Request) -> ScopeKey {
     let metadata = request.metadata.as_ref();
     if let Some(value) = metadata
         .and_then(|metadata| metadata.http_headers.as_ref())

@@ -42,14 +42,14 @@ use crate::core::algorithm::{Algorithm, Driver, RoutingOutcome};
 use crate::core::processor::Event;
 use crate::{LibsyError, Result};
 
-mod budget;
+pub(crate) mod budget;
 mod signals;
 mod telemetry;
 #[cfg(test)]
 mod tests;
-mod transcript;
+pub(crate) mod transcript;
 mod trigger;
-mod turn;
+pub(crate) mod turn;
 
 use super::util::buffered_response::{BufferedResponse, buffer_response};
 use super::util::robustness::safe_error_summary;

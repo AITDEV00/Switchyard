@@ -41,6 +41,7 @@ quality, see [Examples](../tuning/examples.md).
 | [Escalation](escalation_router_routing.md) | `llm_classifier`, `mode = "escalation"` | The weak model serves until a judge reports the same failure on consecutive turns. Then the session latches to the strong model. |
 | [Custom](llm_classifier_routing.md#custom-multi-target-routing) | `llm_classifier`, `mode = "custom"` | Your own judge prompt and schema choose among any number of targets. |
 | [Advisor Gate](advisor_gate_routing.md) | `advisor` | One executor serves every turn. A stronger advisor reviews its plans and "done" claims. |
+| [Stage Review](stage_router_routing.md#stage_review) | `stage_review` | The stage router's tiers, plus a deep reviewer that checks the efficient tier's terminal turns and may replace them once. |
 | [Verification-Gated](vgr_routing.md) | `vgr` | An efficient model drafts. Verified answers stay on the efficient tier, and everything else goes to the capable model. |
 | [Prefill](prefill_routing.md) | `prefill_router` | A classifier you train on the prompt's hidden states picks the target. Experimental: Switchyard supplies no checkpoint, exporter, or encoder assets. |
 | [Random](random_routing.md) | `random` | A fixed traffic split. |
@@ -59,15 +60,17 @@ quality, see [Examples](../tuning/examples.md).
 | `composite` | A judge at each user turn, tool results in between | One judge call per user turn or session | Every request, with a per-user-turn default | Required, or `message_hash_fallback` | Last tier, else efficient | Not benchmarked | [Composite Routing](composite_routing.md#configuration) |
 | `stage_router`, plan/execute settings | Stage scores recent tool results. | Stage makes no classifier calls. | Stage holds efficient after a switch. | A stable ID is required from the first planning request to retain the hold. | Stage selects capable. | [GPT-6 benchmark results](../benchmarks.md#deepswe-v11). The [historical Plan/Execute results](../benchmarks.md#deepswe) used the removed implementation. | See [Plan/Execute with Stage](stage_router_routing.md#plan-and-execute). |
 | `advisor` | The executor's terminal turn | One advisor review per gated turn, up to `max_reviews` | Never. One executor serves. | Scopes the review budget | An unreadable verdict or a failed advisor call lets the buffered executor turn through (`fail_open`, default `true`). `fail_open = false` stops the request. | [DeepSWE results](../benchmarks.md#deepswe) with the [DeepSWE v1.1 profile](../../benchmark/routing-profiles/deepswe-v11-advisor-gate-luna-sol.toml) | That profile |
+| `stage_review` | Tool results, plus the reviewer's verdict on efficient terminal turns | Optional judge on ambiguous turns; one reviewer consult per gated turn, up to `max_reviews` | Every request, as `stage_router` | Scopes the review budget | Reviewer failures and unreadable verdicts release the buffered candidate (`review_fail_open`, default `true`), or stop the request | Not benchmarked | The [`stage_review` schema](../reference/toml_schema.md#stage_review) |
 | `vgr` | Evidence about an efficient candidate | Verifier and judge calls | Per final answer | See [the page](vgr_routing.md) | Capable tier | Not benchmarked. Planned for 0.4.0. | [`examples/vgr-local-servers.toml`](../../examples/vgr-local-servers.toml) |
 | `prefill_router` | Hidden states of the prompt | Encoder inference, no provider call | Every request | Not required | Checkpoint output | Experimental. No checkpoint is supplied. | [Schema example](../reference/toml_schema.md#prefill_router) |
 | `random` | Weights | None | Every request | Not required | Not applicable | Utility | [Random Routing](random_routing.md) |
 | `passthrough` | Nothing | None | Never | Not required | Not applicable | Utility | [Schema](../reference/toml_schema.md#passthrough) |
 | `noop` | Nothing | None | Never | Not required | Not applicable | Smoke test | [Schema](../reference/toml_schema.md#noop) |
 
-Every route streams the served model's reply. Three hold a turn back first.
+Every route streams the served model's reply. Four hold a turn back first.
 Escalation buffers the weak reply until the judge rules on it. `advisor` holds a
-gated turn until the review finishes. `vgr` holds a local candidate until it is
+gated turn until the review finishes. `stage_review` holds the efficient tier's
+terminal turns until its reviewer rules. `vgr` holds a local candidate until it is
 verified. Task judges before the turn is served, which adds the judge's latency
 to every judged request.
 

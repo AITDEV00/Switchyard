@@ -4039,4 +4039,174 @@ advisor_target = "advisor"
         );
         assert!(error_message(&invalid).contains("max_reviews must be at least 1"));
     }
+
+    const STAGE_REVIEW_CONFIG: &str = r#"
+schema_version = 1
+
+[llm_clients.answers]
+format = "openai_chat"
+base_url = "https://example.test/v1"
+
+[decision_clients.decisions]
+format = "system_one"
+endpoint = "https://example.test/v1/systemone"
+api_key_env = "PATH"
+timeout_ms = 2000
+
+[targets.capable]
+id = "upstream/capable"
+llm_client = "answers"
+
+[targets.efficient]
+id = "upstream/efficient"
+llm_client = "answers"
+
+[targets.reviewer]
+id = "upstream/reviewer"
+llm_client = "answers"
+
+[decision_targets.tier_judge]
+id = "upstream/tier-judge"
+decision_client = "decisions"
+
+[routes.gated]
+id = "switchyard/stage-review"
+type = "stage_review"
+capable_target = "capable"
+efficient_target = "efficient"
+picker = "efficient_first"
+confidence_threshold = 0.5
+reviewer_target = "reviewer"
+
+[routes.gated.classifier]
+target = "tier_judge"
+
+[routes.gated.classifier.decision]
+cutoff = 0.6
+"#;
+
+    #[test]
+    fn stage_review_route_parses_with_defaults_and_builds() -> RunnerResult<()> {
+        let state = runner_from_toml(STAGE_REVIEW_CONFIG)?;
+        let route = state
+            .route("switchyard/stage-review")
+            .expect("stage_review route should exist");
+        let models = route.models();
+        assert_eq!(
+            models.models_for(&Category::Capable),
+            [ModelId::from("capable")]
+        );
+        assert_eq!(
+            models.models_for(&Category::Efficient),
+            [ModelId::from("efficient")]
+        );
+        assert_eq!(
+            models.models_for(&Category::Any),
+            [ModelId::from("capable"), ModelId::from("efficient")]
+        );
+        // The reviewer leads the Judge group: consults and revisions read its
+        // first model. The tier classifier resolves its own judge through its
+        // target override and never reads this group.
+        assert_eq!(
+            models.models_for(&Category::Judge),
+            [ModelId::from("reviewer")]
+        );
+        assert_eq!(
+            state
+                .models()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["switchyard/stage-review"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage_review_route_accepts_every_gate_knob() -> RunnerResult<()> {
+        let tuned = STAGE_REVIEW_CONFIG.replace(
+            "reviewer_target = \"reviewer\"",
+            concat!(
+                "reviewer_target = \"reviewer\"\n",
+                "reviewer_system_prompt = \"review the candidate\"\n",
+                "max_reviews = 2\n",
+                "review_max_tokens = 4096\n",
+                "review_temperature = 0.2\n",
+                "review_transcript_max_chars = 100000\n",
+                "review_fail_open = false\n",
+            ),
+        );
+        runner_from_toml(&tuned)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stage_review_route_rejects_unknown_keys() {
+        let invalid = STAGE_REVIEW_CONFIG.replace(
+            "reviewer_target = \"reviewer\"",
+            "reviewer_target = \"reviewer\"\nbogus_field = 1",
+        );
+        assert!(error_message(&invalid).contains("bogus_field"));
+    }
+
+    #[test]
+    fn stage_review_route_requires_reviewer_target() {
+        let missing = STAGE_REVIEW_CONFIG.replace("reviewer_target = \"reviewer\"\n", "");
+        assert!(error_message(&missing).contains("reviewer_target"));
+    }
+
+    #[test]
+    fn stage_review_route_rejects_unknown_reviewer() {
+        let invalid = STAGE_REVIEW_CONFIG.replace(
+            "reviewer_target = \"reviewer\"",
+            "reviewer_target = \"missing\"",
+        );
+        assert!(error_message(&invalid).contains("missing"));
+    }
+
+    #[test]
+    fn stage_review_route_rejects_reviewer_as_a_tier() {
+        for tier in ["capable", "efficient"] {
+            let invalid = STAGE_REVIEW_CONFIG.replace(
+                "reviewer_target = \"reviewer\"",
+                &format!("reviewer_target = \"{tier}\""),
+            );
+            assert!(
+                error_message(&invalid).contains("reviewer_target must be a separate"),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_review_route_rejects_zero_max_reviews() {
+        let invalid = STAGE_REVIEW_CONFIG.replace(
+            "reviewer_target = \"reviewer\"",
+            "reviewer_target = \"reviewer\"\nmax_reviews = 0",
+        );
+        assert!(error_message(&invalid).contains("max_reviews must be at least 1"));
+    }
+
+    #[test]
+    fn stage_review_route_lists_both_judges_as_decision_targets() {
+        let targets = route_targets(STAGE_REVIEW_CONFIG)
+            .expect("stage_review route should parse")
+            .pop()
+            .expect("one route");
+        let judge_names = targets
+            .judge_targets
+            .iter()
+            .map(|target| target.name.as_str())
+            .collect::<Vec<_>>();
+        // The reviewer consults and the tier classifier's judge each need a
+        // client; neither is a completion destination.
+        assert_eq!(judge_names, ["tier_judge", "reviewer"]);
+        assert_eq!(
+            targets
+                .answer_targets
+                .iter()
+                .map(|target| target.name.as_str())
+                .collect::<Vec<_>>(),
+            ["capable", "efficient"]
+        );
+    }
 }

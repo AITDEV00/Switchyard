@@ -10,7 +10,7 @@ use switchyard_protocol::{AggLlmResponse, ContentBlock, StopReason};
 /// Whether the turn carries tool use on either signal: a `ToolUse` stop
 /// reason, or any tool-call block (some OSS servers mislabel tool-call turns
 /// as an ordinary stop, so block presence wins).
-pub(super) fn has_tool_use(agg: &AggLlmResponse) -> bool {
+pub(crate) fn has_tool_use(agg: &AggLlmResponse) -> bool {
     agg.outputs.iter().any(|output| {
         output.stop_reason == Some(StopReason::ToolUse)
             || output
@@ -21,7 +21,7 @@ pub(super) fn has_tool_use(agg: &AggLlmResponse) -> bool {
 }
 
 /// The turn's visible text: all text blocks joined; empty means none.
-pub(super) fn visible_text(agg: &AggLlmResponse) -> Option<String> {
+pub(crate) fn visible_text(agg: &AggLlmResponse) -> Option<String> {
     let text: Vec<&str> = agg
         .outputs
         .iter()
