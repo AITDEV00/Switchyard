@@ -14,11 +14,13 @@ use switchyard_protocol::{
 };
 
 use super::StageReview;
+use crate::LibsyError;
 use crate::Result;
 use crate::algorithms::stage::StageRouterConfig;
 use crate::algorithms::util::stage::PickerMode;
-use crate::core::algorithm::Algorithm;
+use crate::core::algorithm::{Algorithm, Call};
 use crate::core::testing::{Serve, reply, test_drive_with_models};
+use switchyard_protocol::DecisionResponse;
 
 const EFFICIENT: &str = "weak";
 const CAPABLE: &str = "strong";
@@ -556,6 +558,143 @@ async fn the_failure_cap_stops_consulting_a_down_reviewer() {
         let answer = answer_text(algorithm.clone(), session_request("s-cap"), serve).await;
         assert_eq!(answer, EFFICIENT);
     }
+}
+
+/// Serves calls exactly as the production host does: no blanket
+/// `recover_errors`, only what the algorithm asked for on the call.
+///
+/// [`test_drive_with_models`] force-enables recovery on every call so
+/// routing policies can be tested around failures. That mask is precisely
+/// what let a consult using plain `call_model` abort the whole run in
+/// production while every unit test passed: the host's serve loop
+/// (`libsy-llm-client/src/run.rs::serve`) never sets `recover_errors`, so
+/// an unrecovered reviewer error fails the request instead of reaching the
+/// gate's fail-open release. This driver reproduces the host contract.
+async fn drive_as_host(
+    algorithm: Arc<dyn Algorithm>,
+    request: Request,
+    serve: impl Serve,
+) -> Result<(ModelId, Response)> {
+    use crate::core::algorithm::RuntimeModels;
+    use crate::drive as host_drive;
+
+    let serve = Arc::new(serve);
+    let serve_for_tail = Arc::clone(&serve);
+    let outcome = host_drive(
+        algorithm,
+        request,
+        Arc::new(RuntimeModels::from(runtime_models())),
+        move |call| {
+            let serve = Arc::clone(&serve);
+            async move {
+                match call {
+                    Call::Model(call) => {
+                        let call = *call;
+                        let target = call.models.first().cloned().ok_or(LibsyError::NoTargets)?;
+                        let request = call.request.clone();
+                        call.respond(async {
+                            serve
+                                .serve(target.clone(), request)
+                                .await
+                                .map_err(|source| LibsyError::client_call(target, source))
+                        })
+                        .await
+                    }
+                    Call::Decision(call) => {
+                        let call = *call;
+                        let model = call.model.clone();
+                        call.respond(std::future::ready(Ok(DecisionResponse {
+                            id: None,
+                            model: Some(model),
+                            answers: Default::default(),
+                            usage: Default::default(),
+                        })))
+                        .await
+                    }
+                }
+            }
+        },
+    )
+    .await?;
+    let selected_model = outcome.selected_model_id()?.clone();
+    let response = match outcome.response {
+        Some(response) => response,
+        None => serve_for_tail
+            .serve(selected_model.clone(), outcome.request)
+            .await
+            .map_err(|source| LibsyError::client_call(selected_model.clone(), source))?,
+    };
+    Ok((selected_model, response))
+}
+
+#[tokio::test]
+async fn reviewer_transport_failure_fails_open_under_the_host_contract() {
+    // Regression: the consult must request error recovery itself. Without
+    // it, a down reviewer aborts the run in production (the client receives
+    // the reviewer's 4xx/5xx) and the refund/fail-open logic never runs,
+    // while the unit suite stays green because its harness force-recovers
+    // every call.
+    let serve = move |target: ModelId, _request: Request| {
+        let target = target.to_string();
+        async move {
+            if target == REVIEWER {
+                return Err(switchyard_protocol::LlmClientError::UpstreamHttp {
+                    status: http::StatusCode::SERVICE_UNAVAILABLE,
+                    body: "reviewer unavailable".to_string(),
+                    headers: Box::default(),
+                });
+            }
+            Ok(reply(target.clone()))
+        }
+    };
+
+    let (model, response) = drive_as_host(gate(1), session_request("s-host-down"), serve)
+        .await
+        .expect("fail-open releases the candidate under the host contract");
+
+    assert_eq!(model.as_str(), EFFICIENT);
+    let agg = response.llm_response.into_agg().await.expect("agg");
+    let text = agg
+        .outputs
+        .iter()
+        .flat_map(|output| output.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    assert_eq!(text, EFFICIENT, "the buffered candidate is the answer");
+}
+
+#[tokio::test]
+async fn reviewer_transport_failure_surfaces_error_when_fail_closed_under_the_host_contract() {
+    let stage = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+    let mut config = super::StageReviewConfig::over(stage);
+    config.fail_open = false;
+    let algorithm: Arc<dyn Algorithm> =
+        Arc::new(StageReview::new(config).expect("test config is valid"));
+
+    let serve = move |target: ModelId, _request: Request| {
+        let target = target.to_string();
+        async move {
+            if target == REVIEWER {
+                return Err(switchyard_protocol::LlmClientError::UpstreamHttp {
+                    status: http::StatusCode::BAD_GATEWAY,
+                    body: "reviewer down".to_string(),
+                    headers: Box::default(),
+                });
+            }
+            Ok(reply(target.clone()))
+        }
+    };
+
+    let result = drive_as_host(algorithm, session_request("s-host-closed"), serve).await;
+
+    assert!(
+        result.is_err(),
+        "fail-closed must surface the reviewer error"
+    );
 }
 
 // ── Verdict parsing ───────────────────────────────────────────────────────

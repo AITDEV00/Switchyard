@@ -302,8 +302,13 @@ impl StageReview {
             metadata: base.metadata.clone(),
         };
         let reviewer = driver.first_model_for(&Category::Judge)?.clone();
+        // The consult must survive its own transport errors: with recovery
+        // left off, a reviewer 4xx/5xx aborts the whole run from the host's
+        // serve loop, which answers the client with the reviewer's error and
+        // skips the refund and fail-open release below. The advisor gate
+        // consults the same way (`call_model_with_error_recovery(.., true)`).
         let reply = driver
-            .call_model(consult_request, vec![reviewer.clone()])
+            .call_model_with_error_recovery(consult_request, vec![reviewer.clone()], true)
             .await?;
         let agg = reply
             .llm_response
