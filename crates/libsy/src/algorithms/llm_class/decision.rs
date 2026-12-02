@@ -90,6 +90,10 @@ pub struct DecisionJudgeConfig {
     pub choices: Vec<DecisionChoice>,
     /// Choice ID whose probability is compared with the cutoff.
     pub apply_cutoff_to: String,
+    /// Selects a tier per turn by the service's selected choice instead of the
+    /// cutoff. The map keys are the choice IDs, exactly the tier names the
+    /// route's targets are named for; the cascade asks for all of them.
+    pub tiers: Option<BTreeMap<String, Category>>,
 }
 
 impl Default for DecisionJudgeConfig {
@@ -108,6 +112,7 @@ impl Default for DecisionJudgeConfig {
                 },
             ],
             apply_cutoff_to: CAPABLE_FIRST.into(),
+            tiers: None,
         }
     }
 }
@@ -140,6 +145,13 @@ impl DecisionJudgeConfig {
                     "decision apply_cutoff_to must name a choice: {}",
                     self.apply_cutoff_to
                 ),
+            });
+        }
+        if let Some(tiers) = &self.tiers
+            && tiers.keys().any(|id| !ids.contains(id.as_str()))
+        {
+            return Err(LibsyError::AlgorithmError {
+                message: "decision tier choices must all name a choice".into(),
             });
         }
         Ok(())
@@ -219,6 +231,38 @@ impl DecisionClassifier {
         }
         Ok(score)
     }
+
+    /// The category of the choice the decision service selected, for the tiered
+    /// mode. Errors when the answer carries no selection or names a choice the
+    /// tier map does not know, so the caller's `fail_open` decides the posture.
+    async fn try_select_tier(
+        &self,
+        decision: DecisionRequest,
+        driver: &Driver,
+        judge: &ModelId,
+    ) -> Result<Category> {
+        let response = driver.call_decision(decision, judge.clone()).await?;
+        let answer = response
+            .answers
+            .get(ROUTE)
+            .ok_or_else(|| LibsyError::invalid_decision(judge.clone(), "missing route answer"))?;
+        let DecisionValue::Choice { selected, .. } = &answer.value else {
+            return Err(LibsyError::invalid_decision(
+                judge.clone(),
+                "expected a route choice",
+            ));
+        };
+        self.config
+            .tiers
+            .as_ref()
+            .and_then(|tiers| tiers.get(selected.as_str()).cloned())
+            .ok_or_else(|| {
+                LibsyError::invalid_decision(
+                    judge.clone(),
+                    format!("decision choice is not a tier: {selected}"),
+                )
+            })
+    }
 }
 
 #[async_trait]
@@ -237,6 +281,33 @@ impl Classifier for DecisionClassifier {
             messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
         }
         let decision = route_request(&messages, &self.question)?;
+        if self.config.tiers.is_some() {
+            let category = match self.try_select_tier(decision, driver, judge).await {
+                Ok(category) => category,
+                Err(error) if self.fail_open => {
+                    return Ok(unavailable(
+                        driver,
+                        judge,
+                        safe_error_summary(&error),
+                        libsy_error_reason(&error),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            let target = driver.first_model_for(&category)?;
+            let evidence = json!({
+                "source": "decision_classifier",
+                "verdict": category.as_str(),
+            });
+            let selected = Score {
+                target: target.clone(),
+                confidence: 1.0,
+                category: Some(category),
+            };
+            driver.record_judgment(Some(selected.clone()), Some(evidence.clone()));
+            driver.set_evidence(evidence);
+            return Ok((Classification::Scores(vec![selected]), None));
+        }
         let score = match self.try_score(decision, driver, judge).await {
             Ok(score) => score,
             Err(error) if self.fail_open => {

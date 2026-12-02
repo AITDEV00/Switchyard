@@ -562,6 +562,43 @@ past `max_reviews` pass through untouched.
 | `review_fail_open` | No | `true` | When `true`, reviewer errors and unparseable verdicts release the buffered candidate. When `false`, they stop the request. |
 | `subagents` | No | unset | Same as `stage_router`. |
 
+### `stage_cascade`
+
+A `stage_router` with an explicit third answer tier above the capable one.
+The tool signals, tiers, holds, picker default, and fall-open behavior are
+exactly as in `stage_router`. The one difference is the judge: on a turn the
+signals cannot decide, a tiered decision judge selects one of the three answer
+tiers by its chosen option, and the selected tier answers the turn.
+
+The two selection origins stay disjoint. The tool-result escalation paths
+(repeated failure, compaction, critical error) land on `capable` exactly as
+they do without a reasoner, so the hard paths never reach the reasoner tier.
+The reasoner is reachable only through the judge, whose instructions should
+reserve it for genuinely reasoning-heavy turns. When the judge is unavailable,
+the route behaves exactly like a `stage_router` whose classifier is absent:
+the turn falls open to the picker's default tier. The selected tier owns the
+answer; there is no consult, no review, and exactly one leaf completion per
+turn.
+
+| Key | Required | Default | Meaning |
+|---|:---:|---|---|
+| `capable_target` | Yes | — | Capable tier. |
+| `efficient_target` | Yes | — | Efficient tier. |
+| `reasoner_target` | Yes | — | Reasoner tier, above `capable`. Must not name a tier target. |
+| `picker` | Yes | — | Tier used when the signals are not confident. Same semantics as `stage_router`. |
+| `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. |
+| `capable_first_threshold` | No | `0.0` | Same as `stage_router`; no effect on a standalone route. |
+| `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
+| `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
+| `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
+| `compaction_override` | No | `true` | Same as `stage_router`. |
+| `capable_hold_turns` | No | `2` | Same as `stage_router`. A judge-selected reasoner arms no hold. |
+| `efficient_hold_turns` | No | `0` | Same as `stage_router`. |
+| `tool_semantics.*` | No | `[]` | Same as `stage_router`. |
+| `handoff_notes` | No | unset | Same as `stage_router`. |
+| `classifier` | Yes | — | Tiered decision judge. Its `decision` choices must be exactly `efficient`, `capable`, and `reasoner`, one per target, or the route refuses to load. `classifier.decision.cutoff` and `classifier.decision.apply_cutoff_to` are rejected: the judge selects a tier by the chosen option, so the binary cutoff has no meaning here. `instructions` defaults to a packaged prompt that reserves `reasoner` for genuinely reasoning-heavy turns. The rest of the `stage_router` judge table applies unchanged. |
+| `subagents` | No | unset | Same as `stage_router`. |
+
 ### `auto`
 
 `auto` is a preset. It builds a `stage_router` route with fixed settings and no

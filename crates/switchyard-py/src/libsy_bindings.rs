@@ -350,6 +350,7 @@ impl PyTaskClassifierConfig {
                         None => defaults.choices,
                     },
                     apply_cutoff_to: apply_cutoff_to.unwrap_or(defaults.apply_cutoff_to),
+                    tiers: None,
                 }),
                 ..TaskClassifierConfig::default()
             },

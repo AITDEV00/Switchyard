@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Stage routing with an explicit third answer tier above `capable`.
+//!
+//! [`StageCascade`] answers exactly as [`StageRouter`](super::stage::StageRouter)
+//! does, through the same [`FallThrough`](super::fall_through::FallThrough)
+//! cascade built by [`build_stage_route`](super::stage::build_stage_route): the
+//! same tool-signal scoring, the same tier holds, the same fall-open default.
+//! The one difference is the fallback judge: on a turn the tool signals cannot
+//! decide, a tiered decision judge selects one of three answer tiers instead
+//! of two, and the turn is answered by the tier it selects.
+//!
+//! The two selection origins stay disjoint:
+//!
+//! - the tool-signal escalation paths (repeated failure, compaction, critical
+//!   error) land on `capable` exactly as they do without a reasoner, so the
+//!   hard paths never reach the reasoner tier;
+//! - the reasoner tier is reachable only through the judge, which the
+//!   deployment's instructions reserve for genuinely reasoning-heavy turns.
+//!
+//! A turn is answered by exactly one leaf: the cascade routes once, the
+//! selected tier's model produces the final answer, and no second model
+//! consults it afterward. When the judge is unavailable or answers with a
+//! choice that is not a tier, the route behaves exactly like a
+//! [`StageRouter`](super::stage::StageRouter) whose classifier is absent:
+//! the turn falls open to the picker's default tier.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use super::fall_through::FallThrough;
+use super::stage::{StageRouterConfig, build_stage_route};
+use crate::Result;
+use crate::core::algorithm::{Algorithm, Driver, RoutingOutcome};
+
+#[cfg(test)]
+mod tests;
+
+/// Telemetry name for the cascade this module assembles.
+const STAGE_CASCADE: &str = "stage_cascade";
+
+/// Routes coding-agent turns across efficient, capable, and reasoner tiers.
+///
+/// The tool-signal paths, holds, and fall-open default come from
+/// `config` verbatim. Only `config.llm_fallback` differs from a plain stage
+/// router: it must be a tiered decision judge whose choices cover the three
+/// tiers, and it may select the reasoner category in addition to the two
+/// stage tiers.
+pub struct StageCascade {
+    route: FallThrough,
+}
+
+impl StageCascade {
+    /// Builds the three-tier cascade over the runtime `efficient`, `capable`,
+    /// and `reasoner` models.
+    ///
+    /// Errors when the underlying stage configuration is rejected, which
+    /// includes a fallback judge that is absent, retains verdicts, or is not a
+    /// tiered decision judge.
+    pub fn new(config: StageRouterConfig) -> Result<Self> {
+        let fallback =
+            config
+                .llm_fallback
+                .as_ref()
+                .ok_or_else(|| crate::LibsyError::AlgorithmError {
+                    message: "stage_cascade requires a tiered decision judge".into(),
+                })?;
+        if fallback.config.tiered_judge().is_none() {
+            return Err(crate::LibsyError::AlgorithmError {
+                message: "stage_cascade requires a decision judge with tier choices".to_string(),
+            });
+        }
+        Ok(Self {
+            route: build_stage_route(config, false)?,
+        })
+    }
+}
+
+#[async_trait]
+impl Algorithm for StageCascade {
+    fn name(&self) -> &str {
+        STAGE_CASCADE
+    }
+
+    async fn route(
+        self: Arc<Self>,
+        driver: Driver,
+        request: switchyard_protocol::Request,
+    ) -> Result<RoutingOutcome> {
+        self.route.execute(driver, request).await
+    }
+}

@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Behavior tests for the three-tier stage cascade.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use switchyard_protocol::{
+    Category, ContentBlock, DecisionAnswer, DecisionResponse, DecisionValue, LlmClientError,
+    LlmRequest, Message, Metadata, ModelId, Request, Response, Role, ToolCall, ToolResult,
+};
+
+use super::StageCascade;
+use crate::LlmFallback;
+use crate::algorithms::llm_class::{
+    CapabilityJudgeConfig, DecisionJudgeConfig, TaskClassifierConfig,
+};
+use crate::algorithms::stage::StageRouterConfig;
+use crate::algorithms::util::affinity::ClassifyTrigger;
+use crate::algorithms::util::stage::PickerMode;
+use crate::core::algorithm::{Algorithm, Call, RuntimeModels};
+use crate::core::testing::reply;
+use crate::{DecisionChoice, LibsyError, Result, StageRouter};
+
+const EFFICIENT: &str = "efficient";
+const CAPABLE: &str = "capable";
+const REASONER: &str = "reasoner";
+const JUDGE: &str = "judge";
+
+fn target(name: &str) -> ModelId {
+    ModelId::new(name)
+}
+
+fn tier_map() -> BTreeMap<String, Category> {
+    [
+        (EFFICIENT.to_string(), Category::Efficient),
+        (CAPABLE.to_string(), Category::Capable),
+        (REASONER.to_string(), Category::Reasoner),
+    ]
+    .into()
+}
+
+/// A tiered decision judge over the three answer tiers, mirroring what a
+/// stage_cascade route wires: three choices, one per tier, by exact name.
+fn tiered_judge() -> DecisionJudgeConfig {
+    DecisionJudgeConfig {
+        choices: vec![
+            DecisionChoice {
+                id: EFFICIENT.into(),
+                description: "ordinary work".into(),
+            },
+            DecisionChoice {
+                id: CAPABLE.into(),
+                description: "difficult coding".into(),
+            },
+            DecisionChoice {
+                id: REASONER.into(),
+                description: "genuinely reasoning-heavy turns".into(),
+            },
+        ],
+        apply_cutoff_to: CAPABLE.into(),
+        instructions: Some("pick a tier".into()),
+        cutoff: None,
+        tiers: Some(tier_map()),
+    }
+}
+
+fn cascade_config() -> StageRouterConfig {
+    let judge = TaskClassifierConfig {
+        judge: CapabilityJudgeConfig::Decision(tiered_judge()),
+        fail_open: true,
+        classify_trigger: ClassifyTrigger::EveryRequest,
+        message_hash_fallback: false,
+        recent_turn_window: None,
+    };
+    StageRouterConfig {
+        llm_fallback: Some(LlmFallback {
+            target: Some(target(JUDGE)),
+            config: judge,
+        }),
+        ..StageRouterConfig::new(PickerMode::EfficientFirst, 0.5)
+    }
+}
+
+fn cascade() -> Arc<dyn Algorithm> {
+    Arc::new(StageCascade::new(cascade_config()).expect("test config is valid"))
+}
+
+fn runtime_models() -> HashMap<Category, Vec<ModelId>> {
+    [
+        (Category::Judge, vec![target(JUDGE)]),
+        (Category::Efficient, vec![target(EFFICIENT)]),
+        (Category::Capable, vec![target(CAPABLE)]),
+        (Category::Reasoner, vec![target(REASONER)]),
+        (
+            Category::Any,
+            vec![target(CAPABLE), target(EFFICIENT), target(REASONER)],
+        ),
+    ]
+    .into()
+}
+
+/// Records every served call: the target of model calls and the selected
+/// choice of decision calls. Model calls echo their target so the answer's
+/// origin is visible in the response text.
+#[derive(Default)]
+struct Recorder {
+    model_calls: parking_lot::Mutex<Vec<String>>,
+    decision_calls: parking_lot::Mutex<Vec<String>>,
+    selection: parking_lot::Mutex<Option<String>>,
+    fail_decisions: parking_lot::Mutex<bool>,
+}
+
+impl Recorder {
+    fn select(self: &Arc<Self>, choice: &str) {
+        *self.selection.lock() = Some(choice.to_string());
+    }
+
+    fn fail_decisions(self: &Arc<Self>) {
+        *self.fail_decisions.lock() = true;
+    }
+
+    /// Serves the routed leaf the way a host does after routing: records
+    /// the target and echoes it back as the answer.
+    fn serve_leaf(self: &Arc<Self>, target: ModelId, _request: Request) -> Response {
+        let target = target.to_string();
+        self.model_calls.lock().push(target.clone());
+        reply(target)
+    }
+
+    fn serve(
+        self: &Arc<Self>,
+    ) -> impl Fn(Call) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + '_
+    {
+        let recorder = Arc::clone(self);
+        move |call| {
+            let recorder = Arc::clone(&recorder);
+            Box::pin(async move {
+                match call {
+                    Call::Model(call) => {
+                        let target = call.models.first().cloned().ok_or(LibsyError::NoTargets)?;
+                        let response = recorder.serve_leaf(target, call.request.clone());
+                        call.respond(std::future::ready(Ok(response))).await
+                    }
+                    Call::Decision(call) => {
+                        let selected = recorder
+                            .selection
+                            .lock()
+                            .clone()
+                            .unwrap_or_else(|| EFFICIENT.to_string());
+                        recorder.decision_calls.lock().push(selected.clone());
+                        let answer = if *recorder.fail_decisions.lock() {
+                            Err(LibsyError::client_call(
+                                JUDGE,
+                                LlmClientError::General("decision service unavailable".into()),
+                            ))
+                        } else {
+                            Ok(DecisionResponse {
+                                id: None,
+                                model: Some(call.model.clone()),
+                                answers: BTreeMap::from([(
+                                    "route".into(),
+                                    DecisionAnswer {
+                                        value: DecisionValue::Choice {
+                                            selected,
+                                            probabilities: None,
+                                        },
+                                        provider_confidence: None,
+                                    },
+                                )]),
+                                usage: Default::default(),
+                            })
+                        };
+                        call.respond(std::future::ready(answer)).await
+                    }
+                }
+            })
+        }
+    }
+}
+
+async fn drive(
+    algorithm: Arc<dyn Algorithm>,
+    request: Request,
+    recorder: &Arc<Recorder>,
+) -> Result<(ModelId, Response)> {
+    let models = Arc::new(RuntimeModels::new(runtime_models()));
+    let outcome = crate::drive(algorithm, request, Arc::clone(&models), recorder.serve()).await?;
+    let selected = outcome.selected_model_id()?.clone();
+    let response = match outcome.response {
+        Some(response) => response,
+        // The host serves the routed leaf; drive it the same way so the
+        // recorder sees exactly the one completion the caller would pay for.
+        None => recorder.serve_leaf(selected.clone(), outcome.request),
+    };
+    Ok((selected, response))
+}
+
+fn session_request(prompt: &str) -> Request {
+    Request {
+        llm_request: LlmRequest {
+            model: Some("cascade".to_string()),
+            messages: vec![Message::text(Role::User, prompt)],
+            ..LlmRequest::default()
+        },
+        raw_request: None,
+        metadata: Some(Metadata {
+            session_id: Some("session-1".to_string()),
+            ..Default::default()
+        }),
+    }
+}
+
+/// One task followed by `failures` tool steps that all ended in an error.
+fn failing_tool_request(failures: usize) -> Request {
+    let mut messages = vec![Message::text(Role::User, "fix the build")];
+    for index in 0..failures {
+        let id = format!("call_{index}");
+        messages.push(Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: id.clone(),
+                name: "Bash".to_string(),
+                arguments: serde_json::json!({"command": "cargo test"}),
+            })],
+        ));
+        messages.push(Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult(ToolResult {
+                tool_call_id: id,
+                content: vec![ContentBlock::Text {
+                    text: "fatal runtime error: out of memory".to_string(),
+                }],
+                is_error: Some(true),
+            })],
+        ));
+    }
+    Request {
+        llm_request: LlmRequest {
+            model: Some("cascade".to_string()),
+            messages,
+            ..LlmRequest::default()
+        },
+        raw_request: None,
+        metadata: Some(Metadata {
+            session_id: Some("session-1".to_string()),
+            ..Default::default()
+        }),
+    }
+}
+
+async fn answer_target(
+    algorithm: Arc<dyn Algorithm>,
+    request: Request,
+    recorder: &Arc<Recorder>,
+) -> String {
+    let (selected, _) = drive(algorithm, request, recorder)
+        .await
+        .expect("drive succeeds");
+    selected.to_string()
+}
+
+async fn answer_text(response: Response) -> String {
+    let agg = response.llm_response.into_agg().await.expect("agg");
+    agg.outputs
+        .iter()
+        .flat_map(|output| output.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+// ── Selection ───────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn ordinary_turn_defaults_to_efficient() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(EFFICIENT);
+    let selected = answer_target(
+        cascade(),
+        session_request("summarize the meeting notes"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(selected, EFFICIENT);
+}
+
+#[tokio::test]
+async fn coding_turn_picks_capable() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let selected = answer_target(
+        cascade(),
+        session_request("hunt a multi-file concurrency bug across the scheduler"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(selected, CAPABLE);
+}
+
+#[tokio::test]
+async fn reasoning_turn_picks_reasoner() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(REASONER);
+    let request = session_request(
+        "prove whether this scheduling system can deadlock, and derive the exact constraint that prevents it",
+    );
+    let selected = answer_target(cascade(), request, &recorder).await;
+    assert_eq!(selected, REASONER);
+}
+
+// ── Exactly one leaf, no consult ────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_selected_tier_answers_with_exactly_one_leaf_call() {
+    for choice in [EFFICIENT, CAPABLE, REASONER] {
+        let recorder = Arc::new(Recorder::default());
+        recorder.select(choice);
+        let algorithm = cascade();
+        let (selected, response) = drive(algorithm, session_request("answer this turn"), &recorder)
+            .await
+            .expect("drive succeeds");
+        assert_eq!(
+            recorder.model_calls.lock().as_slice(),
+            [choice.to_string()],
+            "only the {choice} leaf may run"
+        );
+        assert_eq!(selected.to_string(), choice);
+        let text = answer_text(response).await;
+        assert_eq!(text, choice, "the leaf's own answer must reach the caller");
+        // The only decision call is the cascade's own tier selection, made
+        // before the leaf ran; no model is consulted after the answer.
+        assert_eq!(recorder.decision_calls.lock().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn spend_only_for_the_chosen_leaf() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(REASONER);
+    answer_target(
+        cascade(),
+        session_request("deep multi-step logical analysis with tight constraints"),
+        &recorder,
+    )
+    .await;
+    let calls = recorder.model_calls.lock().clone();
+    assert_eq!(calls, vec![REASONER.to_string()]);
+    // The other two leaves were never called, so no spend landed on them.
+    assert!(!calls.contains(&EFFICIENT.to_string()));
+    assert!(!calls.contains(&CAPABLE.to_string()));
+}
+
+// ── Disjoint origins: the hard paths never reach the reasoner ───────────────
+
+#[tokio::test]
+async fn tool_signal_escalation_lands_on_capable_even_when_the_judge_prefers_reasoner() {
+    let recorder = Arc::new(Recorder::default());
+    // The judge would pick the reasoner, but the hard path decides first.
+    recorder.select(REASONER);
+    let selected = answer_target(cascade(), failing_tool_request(3), &recorder).await;
+    assert_eq!(selected, CAPABLE);
+    // The signal override decided the turn, so the judge was never consulted.
+    assert!(recorder.decision_calls.lock().is_empty());
+}
+
+// ── Classifier unavailable: stage_router parity ─────────────────────────────
+
+#[tokio::test]
+async fn an_unavailable_classifier_falls_open_like_a_stage_router() {
+    let request = session_request("explain this function in one sentence");
+    let cascade_recorder = Arc::new(Recorder::default());
+    cascade_recorder.fail_decisions();
+    let cascade_selected = answer_target(cascade(), request.clone(), &cascade_recorder).await;
+    // The same request through today's stage_router, whose judge is absent.
+    let stage_router = Arc::new(
+        StageRouter::new(StageRouterConfig::new(PickerMode::EfficientFirst, 0.5))
+            .expect("valid stage config"),
+    );
+    let stage_recorder = Arc::new(Recorder::default());
+    let stage_selected = answer_target(stage_router, request, &stage_recorder).await;
+    assert_eq!(cascade_selected, stage_selected);
+    // Both fell open to the picker's default tier.
+    assert_eq!(cascade_selected, EFFICIENT);
+    // One failed judge consult, then one leaf answering the turn.
+    assert_eq!(cascade_recorder.decision_calls.lock().len(), 1);
+    assert_eq!(
+        cascade_recorder.model_calls.lock().as_slice(),
+        [EFFICIENT.to_string()]
+    );
+}
+
+// ── Configuration ────────────────────────────────────────────────────────────
+
+#[test]
+fn a_cascade_without_a_judge_is_rejected() {
+    let config = StageRouterConfig::new(PickerMode::EfficientFirst, 0.5);
+    let error = match StageCascade::new(config) {
+        Err(error) => error,
+        Ok(_) => panic!("a cascade needs a tiered judge"),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("stage_cascade requires a tiered decision judge"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_cascade_with_a_binary_judge_is_rejected() {
+    let judge = TaskClassifierConfig {
+        judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig {
+            tiers: None,
+            ..tiered_judge()
+        }),
+        fail_open: true,
+        classify_trigger: ClassifyTrigger::EveryRequest,
+        message_hash_fallback: false,
+        recent_turn_window: None,
+    };
+    let config = StageRouterConfig {
+        llm_fallback: Some(LlmFallback {
+            target: Some(target(JUDGE)),
+            config: judge,
+        }),
+        ..StageRouterConfig::new(PickerMode::EfficientFirst, 0.5)
+    };
+    let error = match StageCascade::new(config) {
+        Err(error) => error,
+        Ok(_) => panic!("the judge must carry tier choices"),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("stage_cascade requires a decision judge with tier choices"),
+        "{error}"
+    );
+}
+
+// ── Holds: a reasoner selection arms no tier hold ────────────────────────────
+
+#[tokio::test]
+async fn a_reasoner_selection_arms_no_tier_hold() {
+    // A classifier-selected reasoner is not a signal escalation, so it must
+    // not pin the session to any tier: the next plain turn is judged on its
+    // own merits and may land back on the default tier.
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(REASONER);
+    let algorithm = cascade();
+    let models = Arc::new(RuntimeModels::new(runtime_models()));
+
+    let first = crate::drive(
+        Arc::clone(&algorithm),
+        session_request("derive the invariant, this needs the deepest reasoning"),
+        Arc::clone(&models),
+        recorder.serve(),
+    )
+    .await
+    .expect("first turn routes");
+    assert_eq!(first.selected_model_id().unwrap().to_string(), REASONER);
+
+    // The judge now selects the default tier for the follow-up.
+    recorder.select(EFFICIENT);
+    let second = crate::drive(
+        Arc::clone(&algorithm),
+        session_request("now just restate it in one sentence"),
+        models,
+        recorder.serve(),
+    )
+    .await
+    .expect("second turn routes");
+    // No hold forced the follow-up back onto the reasoner.
+    assert_eq!(second.selected_model_id().unwrap().to_string(), EFFICIENT);
+}

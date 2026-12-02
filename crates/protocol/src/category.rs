@@ -17,6 +17,10 @@ pub enum Category {
     Efficient,
     /// Models the algorithm can use to decide.
     Judge,
+    /// The most capable reasoning tier, above `Capable`. A stage cascade's
+    /// decision judge selects it for genuinely reasoning-heavy turns; the
+    /// tool-signal paths never do.
+    Reasoner,
     /// A deployment-defined group. Only a custom classifier's policy or a direct
     /// decision selects one, and no algorithm ascribes meaning to the name.
     Named(Arc<str>),
@@ -30,6 +34,7 @@ impl Category {
             Self::Capable => "capable",
             Self::Efficient => "efficient",
             Self::Judge => "judge",
+            Self::Reasoner => "reasoner",
             Self::Named(name) => name,
         }
     }
@@ -38,7 +43,7 @@ impl Category {
 impl FromStr for Category {
     type Err = String;
 
-    /// The four reserved names are matched first. Were `"capable"` allowed to
+    /// The five reserved names are matched first. Were `"capable"` allowed to
     /// become a [`Category::Named`] there would be two keys that compare unequal
     /// but print the same, and a lookup of [`Category::Capable`] would silently
     /// miss the configured group.
@@ -48,6 +53,7 @@ impl FromStr for Category {
             "efficient" => Self::Efficient,
             "judge" => Self::Judge,
             "any" => Self::Any,
+            "reasoner" => Self::Reasoner,
             "" => return Err("Category name cannot be empty".to_string()),
             name => Self::Named(Arc::from(name)),
         };

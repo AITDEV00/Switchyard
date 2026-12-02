@@ -4209,4 +4209,218 @@ cutoff = 0.6
             ["capable", "efficient"]
         );
     }
+
+    const STAGE_CASCADE_CONFIG: &str = r#"
+schema_version = 1
+
+[llm_clients.answers]
+format = "openai_chat"
+base_url = "https://example.test/v1"
+
+[decision_clients.decisions]
+format = "system_one"
+endpoint = "https://example.test/v1/systemone"
+api_key_env = "PATH"
+timeout_ms = 2000
+
+[targets.capable]
+id = "upstream/capable"
+llm_client = "answers"
+
+[targets.efficient]
+id = "upstream/efficient"
+llm_client = "answers"
+
+[targets.reasoner]
+id = "upstream/reasoner"
+llm_client = "answers"
+
+[decision_targets.tier_judge]
+id = "upstream/tier-judge"
+decision_client = "decisions"
+
+[routes.cascade]
+id = "switchyard/stage-cascade"
+type = "stage_cascade"
+capable_target = "capable"
+efficient_target = "efficient"
+reasoner_target = "reasoner"
+picker = "efficient_first"
+confidence_threshold = 0.5
+
+[routes.cascade.classifier]
+target = "tier_judge"
+fail_open = true
+recent_turn_window = 6
+
+[routes.cascade.classifier.decision]
+instructions = "pick the tier for the next turn"
+
+[[routes.cascade.classifier.decision.choices]]
+id = "efficient"
+description = "ordinary work"
+
+[[routes.cascade.classifier.decision.choices]]
+id = "capable"
+description = "difficult coding"
+
+[[routes.cascade.classifier.decision.choices]]
+id = "reasoner"
+description = "genuinely reasoning-heavy turns"
+"#;
+
+    #[test]
+    fn stage_cascade_route_parses_and_builds_with_three_tiers() -> RunnerResult<()> {
+        let state = runner_from_toml(STAGE_CASCADE_CONFIG)?;
+        let route = state
+            .route("switchyard/stage-cascade")
+            .expect("stage_cascade route should exist");
+        let models = route.models();
+        assert_eq!(
+            models.models_for(&Category::Capable),
+            [ModelId::from("capable")]
+        );
+        assert_eq!(
+            models.models_for(&Category::Efficient),
+            [ModelId::from("efficient")]
+        );
+        // The reasoner is its own answer tier, not a reuse of the capable slot.
+        assert_eq!(
+            models.models_for(&Category::Reasoner),
+            [ModelId::from("reasoner")]
+        );
+        assert_eq!(
+            models.models_for(&Category::Any),
+            [
+                ModelId::from("capable"),
+                ModelId::from("efficient"),
+                ModelId::from("reasoner")
+            ]
+        );
+        // The tier judge is called through its own target and never answers.
+        assert_eq!(
+            models.models_for(&Category::Judge),
+            [ModelId::from("upstream/tier-judge")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage_cascade_route_rejects_a_missing_choice() {
+        // Drop the reasoner choice: a reasoner tier the judge can never pick
+        // is silently dead config, so the route must refuse to build.
+        let invalid = STAGE_CASCADE_CONFIG.replace(
+            r#"
+[[routes.cascade.classifier.decision.choices]]
+id = "reasoner"
+description = "genuinely reasoning-heavy turns""#,
+            "",
+        );
+        assert!(
+            error_message(&invalid)
+                .contains("choices must be exactly efficient, capable, and reasoner"),
+            "{}",
+            error_message(&invalid)
+        );
+    }
+
+    #[test]
+    fn stage_cascade_route_rejects_an_extra_choice() {
+        let invalid = STAGE_CASCADE_CONFIG.replace(
+            r#"
+[[routes.cascade.classifier.decision.choices]]
+id = "reasoner"
+description = "genuinely reasoning-heavy turns""#,
+            r#"
+[[routes.cascade.classifier.decision.choices]]
+id = "reasoner"
+description = "genuinely reasoning-heavy turns"
+
+[[routes.cascade.classifier.decision.choices]]
+id = "judge"
+description = "not a tier""#,
+        );
+        assert!(
+            error_message(&invalid)
+                .contains("choices must be exactly efficient, capable, and reasoner"),
+            "{}",
+            error_message(&invalid)
+        );
+    }
+
+    #[test]
+    fn stage_cascade_route_rejects_cutoff_settings() {
+        let invalid = STAGE_CASCADE_CONFIG.replace(
+            "instructions = \"pick the tier for the next turn\"",
+            "instructions = \"pick the tier for the next turn\"\ncutoff = 0.6",
+        );
+        assert!(
+            error_message(&invalid).contains("cutoff and apply_cutoff_to have no effect"),
+            "{}",
+            error_message(&invalid)
+        );
+    }
+
+    #[test]
+    fn stage_cascade_route_rejects_reasoner_colliding_with_a_tier() {
+        for tier in ["capable", "efficient"] {
+            let invalid = STAGE_CASCADE_CONFIG.replace(
+                "reasoner_target = \"reasoner\"",
+                &format!("reasoner_target = \"{tier}\""),
+            );
+            let message = error_message(&invalid);
+            assert!(
+                message.contains("reasoner_target must be a separate answer target"),
+                "{tier}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_cascade_route_requires_tiered_decision_choices() {
+        // Without a decision block the runner infers the binary-capable
+        // defaults for a decision target, whose two choices cannot cover the
+        // three configured tiers, so the route must refuse to build either
+        // way: no silent reasoner that is never selectable.
+        let missing = STAGE_CASCADE_CONFIG
+            .split("[routes.cascade.classifier.decision]")
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            error_message(&missing)
+                .contains("choices must be exactly efficient, capable, and reasoner"),
+            "{}",
+            error_message(&missing)
+        );
+        // A judge target that is not a decision target gets no inferred
+        // decision block, so the route must name the missing block.
+        let llm_judge = missing.replace(
+            "[decision_targets.tier_judge]\nid = \"upstream/tier-judge\"\ndecision_client = \"decisions\"",
+            "[targets.tier_judge]\nid = \"upstream/tier-judge\"\nllm_client = \"answers\"",
+        );
+        assert!(
+            error_message(&llm_judge).contains("classifier.decision is required"),
+            "{}",
+            error_message(&llm_judge)
+        );
+    }
+
+    #[test]
+    fn stage_cascade_route_lists_the_tier_judge_only_as_a_judge_target() {
+        let mut targets = route_targets(STAGE_CASCADE_CONFIG)
+            .expect("stage_cascade route should parse")
+            .pop()
+            .expect("one route");
+        assert_eq!(targets.judge_targets.remove(0).name.as_str(), "tier_judge");
+        assert!(targets.judge_targets.is_empty());
+        assert_eq!(
+            targets
+                .answer_targets
+                .iter()
+                .map(|target| target.name.as_str())
+                .collect::<Vec<_>>(),
+            ["capable", "efficient", "reasoner"]
+        );
+    }
 }

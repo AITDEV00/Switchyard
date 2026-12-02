@@ -531,6 +531,16 @@ impl TaskClassifierConfig {
         }
         Ok(())
     }
+
+    /// The decision judge's tier map when this classifier selects answer tiers
+    /// by the service's chosen option, and `None` when it applies the binary
+    /// cutoff or is not a decision judge.
+    pub fn tiered_judge(&self) -> Option<&std::collections::BTreeMap<String, Category>> {
+        match &self.judge {
+            CapabilityJudgeConfig::Decision(judge) => judge.tiers.as_ref(),
+            CapabilityJudgeConfig::Llm(_) => None,
+        }
+    }
 }
 
 /// Policy that maps a custom classifier verdict to a routing target.
