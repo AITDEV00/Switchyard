@@ -184,6 +184,11 @@ pub struct StageRouterConfig {
     /// Capability judge consulted on turns the signals leave undecided. It uses
     /// the runtime judge model and the standalone capability route's settings.
     pub llm_fallback: Option<LlmFallback>,
+    /// Input capabilities the stage cascade's tiers declare. A `Some(false)`
+    /// removes that tier from requests using the input, ahead of every other
+    /// tier-selecting classifier. Unset leaves the cascade unconstrained.
+    /// Ignored by the two-tier stage router.
+    pub tier_capabilities: crate::TierCapabilities,
 }
 
 impl StageRouterConfig {
@@ -203,6 +208,7 @@ impl StageRouterConfig {
             capable_system_prompt: None,
             efficient_system_prompt: None,
             llm_fallback: None,
+            tier_capabilities: crate::TierCapabilities::default(),
         }
     }
 }

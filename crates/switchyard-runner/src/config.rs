@@ -419,6 +419,36 @@ impl DeploymentConfig {
         }
     }
 
+    /// Fills each stage cascade route's tier capabilities from the
+    /// `supports_images` declarations of the targets it routes between.
+    ///
+    /// A route whose tiers declare no input constraints stays unconstrained,
+    /// which keeps the existing behavior for cascades composed of
+    /// interchangeable tiers.
+    pub(crate) fn infer_tier_capabilities(&mut self) {
+        let declarations = self
+            .targets
+            .iter()
+            .map(|(name, target)| (name.clone(), target.supports_images))
+            .collect::<BTreeMap<_, _>>();
+        for route in self.routes.values_mut() {
+            if let AlgorithmSpec::StageCascade {
+                capable_target,
+                efficient_target,
+                reasoner_target,
+                tier_capabilities,
+                ..
+            } = &mut route.algorithm
+            {
+                *tier_capabilities = libsy::TierCapabilities {
+                    capable_vision: declarations.get(capable_target).copied().flatten(),
+                    efficient_vision: declarations.get(efficient_target).copied().flatten(),
+                    reasoner_vision: declarations.get(reasoner_target).copied().flatten(),
+                };
+            }
+        }
+    }
+
     pub(crate) fn requires_target_admission(&self) -> bool {
         self.routes
             .values()
@@ -1571,6 +1601,10 @@ struct TargetConfig {
     system_prompt: Option<String>,
     /// Reasoning effort forced on every request to this target, replacing the caller's value.
     reasoning_effort: Option<String>,
+    /// Whether this target accepts image input. A stage cascade route reads the
+    /// declarations of its answer tiers to keep image-carrying requests away
+    /// from a tier that would reject them.
+    supports_images: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -4422,5 +4456,116 @@ description = "not a tier""#,
                 .collect::<Vec<_>>(),
             ["capable", "efficient", "reasoner"]
         );
+    }
+
+    #[tokio::test]
+    async fn stage_cascade_tier_capabilities_come_from_target_declarations() {
+        // A cascade whose capable tier declares itself image-disabled must carry
+        // that constraint into the built algorithm: a judge verdict for the
+        // excluded tier must not answer an image-carrying request.
+        let declared = STAGE_CASCADE_CONFIG.replace(
+            "[targets.capable]\nid = \"upstream/capable\"\nllm_client = \"answers\"",
+            "[targets.capable]\nid = \"upstream/capable\"\nllm_client = \"answers\"\nsupports_images = false",
+        );
+        let factory =
+            crate::AlgorithmFactory::from_toml(&declared).expect("declared cascade should parse");
+        let built = factory.build().expect("declared cascade should build");
+        let (algorithm, _) = built
+            .get("switchyard/stage-cascade")
+            .expect("cascade route should build")
+            .clone();
+
+        let mut llm_request = switchyard_protocol::text_request(
+            Some("switchyard/stage-cascade".to_string()),
+            "describe this screenshot",
+        );
+        llm_request.messages = vec![switchyard_protocol::Message::new(
+            switchyard_protocol::Role::User,
+            vec![switchyard_protocol::ContentBlock::Image {
+                source: switchyard_protocol::ImageSource::Base64 {
+                    media_type: Some("image/png".to_string()),
+                    data: "aGVsbG8=".to_string(),
+                },
+            }],
+        )];
+        let request = switchyard_protocol::Request {
+            llm_request,
+            raw_request: None,
+            metadata: None,
+        };
+        let models = libsy::RuntimeModels::new(
+            [
+                (Category::Efficient, vec![ModelId::from("efficient")]),
+                (Category::Capable, vec![ModelId::from("capable")]),
+                (Category::Reasoner, vec![ModelId::from("reasoner")]),
+                (Category::Judge, vec![ModelId::from("upstream/tier-judge")]),
+                (
+                    Category::Any,
+                    vec![
+                        ModelId::from("capable"),
+                        ModelId::from("efficient"),
+                        ModelId::from("reasoner"),
+                    ],
+                ),
+            ]
+            .into(),
+        );
+        let outcome = libsy::drive(algorithm, request, std::sync::Arc::new(models), |call| {
+            Box::pin(async move {
+                match call {
+                    libsy::Call::Model(call) => {
+                        let target = call.models.first().cloned().expect("a target");
+                        let response = switchyard_protocol::Response {
+                            llm_response: switchyard_protocol::LlmResponse::Agg(
+                                switchyard_protocol::text_response(
+                                    Some(target.to_string()),
+                                    target.to_string(),
+                                ),
+                            ),
+                            metadata: None,
+                            upstream_headers: Default::default(),
+                        };
+                        call.respond(std::future::ready(Ok(response))).await
+                    }
+                    libsy::Call::Decision(call) => {
+                        let response = switchyard_protocol::DecisionResponse {
+                            id: None,
+                            model: Some(call.model.clone()),
+                            answers: [(
+                                "route".to_string(),
+                                switchyard_protocol::DecisionAnswer {
+                                    value: switchyard_protocol::DecisionValue::Choice {
+                                        // The judge asks for the excluded tier.
+                                        selected: "capable".to_string(),
+                                        probabilities: None,
+                                    },
+                                    provider_confidence: None,
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                            usage: Default::default(),
+                        };
+                        call.respond(std::future::ready(Ok(response))).await
+                    }
+                }
+            })
+        })
+        .await
+        .expect("routes the image request");
+        // The judge said capable and the capable tier declared itself
+        // image-disabled, so the eligible default answers instead.
+        assert_eq!(
+            outcome.selected_model_id().unwrap().to_string(),
+            "efficient"
+        );
+    }
+
+    #[test]
+    fn stage_cascade_without_declarations_stays_unconstrained() {
+        let factory =
+            crate::AlgorithmFactory::from_toml(STAGE_CASCADE_CONFIG).expect("cascade parses");
+        let built = factory.build().expect("cascade builds");
+        assert_eq!(built.len(), 1);
     }
 }

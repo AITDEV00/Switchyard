@@ -477,3 +477,175 @@ async fn a_reasoner_selection_arms_no_tier_hold() {
     // No hold forced the follow-up back onto the reasoner.
     assert_eq!(second.selected_model_id().unwrap().to_string(), EFFICIENT);
 }
+
+// ── Modality eligibility: an excluded tier never answers an image turn ────────
+
+use crate::TierCapabilities;
+use switchyard_protocol::ImageSource;
+
+fn vision_constrained_cascade() -> Arc<dyn Algorithm> {
+    let mut config = cascade_config();
+    config.tier_capabilities = TierCapabilities {
+        efficient_vision: Some(true),
+        capable_vision: Some(false),
+        reasoner_vision: Some(true),
+    };
+    Arc::new(StageCascade::new(config).expect("test config is valid"))
+}
+
+fn image_request(content: Vec<ContentBlock>) -> Request {
+    let mut request = session_request("what is in this screenshot");
+    request.llm_request.messages = vec![Message::new(Role::User, content)];
+    request
+}
+
+fn screenshot_block() -> ContentBlock {
+    ContentBlock::Image {
+        source: ImageSource::Base64 {
+            media_type: Some("image/png".to_string()),
+            data: "aGVsbG8=".to_string(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn an_image_turn_never_lands_on_the_text_only_tier() {
+    for excluded_choice in [CAPABLE] {
+        let recorder = Arc::new(Recorder::default());
+        // The judge, a hold, or a hard signal all point at the excluded tier.
+        recorder.select(excluded_choice);
+        let selected = answer_target(
+            vision_constrained_cascade(),
+            image_request(vec![
+                ContentBlock::Text {
+                    text: "describe this".to_string(),
+                },
+                screenshot_block(),
+            ]),
+            &recorder,
+        )
+        .await;
+        assert_eq!(
+            selected, EFFICIENT,
+            "an image turn must route among the eligible tiers"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hard_signal_escalation_on_an_image_turn_skips_the_excluded_tier() {
+    let recorder = Arc::new(Recorder::default());
+    // Repeated failing tool results force the capable tier on a text turn.
+    // On an image turn the same escalation must skip the text-only leaf
+    // rather than produce a guaranteed 400.
+    let mut request = failing_tool_request(3);
+    request
+        .llm_request
+        .messages
+        .push(Message::new(Role::User, vec![screenshot_block()]));
+    let selected = answer_target(vision_constrained_cascade(), request, &recorder).await;
+    assert_eq!(
+        selected, REASONER,
+        "escalation on an image turn goes to the highest eligible tier"
+    );
+}
+
+#[tokio::test]
+async fn a_text_turn_keeps_the_existing_three_tier_behavior_when_vision_is_constrained() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let selected = answer_target(
+        vision_constrained_cascade(),
+        session_request("refactor the scheduler module"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(selected, CAPABLE);
+}
+
+#[tokio::test]
+async fn an_image_in_history_keeps_the_session_off_the_excluded_tier() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let mut request = session_request("and now summarize our discussion");
+    request
+        .llm_request
+        .messages
+        .insert(0, Message::new(Role::User, vec![screenshot_block()]));
+    let selected = answer_target(vision_constrained_cascade(), request, &recorder).await;
+    assert_eq!(selected, EFFICIENT);
+}
+
+#[tokio::test]
+async fn an_image_returned_by_a_tool_keeps_the_turn_off_the_excluded_tier() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let mut request = session_request("run the screenshot tool");
+    request.llm_request.messages.push(Message::new(
+        Role::Tool,
+        vec![ContentBlock::ToolResult(ToolResult {
+            tool_call_id: "call_0".to_string(),
+            content: vec![screenshot_block()],
+            is_error: None,
+        })],
+    ));
+    let selected = answer_target(vision_constrained_cascade(), request, &recorder).await;
+    assert_eq!(selected, EFFICIENT);
+}
+
+#[tokio::test]
+async fn a_judge_outage_still_never_routes_an_image_to_the_excluded_tier() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.fail_decisions();
+    let selected = answer_target(
+        vision_constrained_cascade(),
+        image_request(vec![screenshot_block()]),
+        &recorder,
+    )
+    .await;
+    // Fail-open lands on the eligible default, never on the excluded tier.
+    assert_eq!(selected, EFFICIENT);
+}
+
+#[tokio::test]
+async fn an_image_turn_with_no_eligible_tier_fails_before_any_model_call() {
+    let mut config = cascade_config();
+    config.tier_capabilities = TierCapabilities {
+        efficient_vision: Some(false),
+        capable_vision: Some(false),
+        reasoner_vision: Some(false),
+    };
+    let algorithm = Arc::new(StageCascade::new(config).expect("test config is valid"));
+    let recorder = Arc::new(Recorder::default());
+    let result = crate::drive(
+        algorithm,
+        image_request(vec![screenshot_block()]),
+        Arc::new(RuntimeModels::new(runtime_models())),
+        recorder.serve(),
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("no tier can serve an image turn; expected a failure"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("no tier accepts"));
+    assert!(
+        recorder.model_calls.lock().is_empty(),
+        "the request must fail before any provider call"
+    );
+}
+
+#[tokio::test]
+async fn an_unconstrained_cascade_keeps_routing_image_turns_to_the_judge_tier() {
+    // No declarations: the cascade must not change behavior for deployments
+    // whose tiers are interchangeable.
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let selected = answer_target(
+        cascade(),
+        image_request(vec![screenshot_block()]),
+        &recorder,
+    )
+    .await;
+    assert_eq!(selected, CAPABLE);
+}

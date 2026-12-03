@@ -100,6 +100,15 @@ impl FallThrough {
         self.classifiers.push(classifier);
         self
     }
+
+    /// Prepends a classifier, ahead of every classifier already in the
+    /// cascade. An eligibility gate uses this: a request a downstream
+    /// classifier would route to a target that cannot serve it must never
+    /// reach that classifier, because a decisive score is final.
+    pub(crate) fn with_leading_classifier(mut self, classifier: Arc<dyn Classifier>) -> Self {
+        self.classifiers.insert(0, classifier);
+        self
+    }
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
     pub(crate) async fn execute(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         let session = session_id(&request);

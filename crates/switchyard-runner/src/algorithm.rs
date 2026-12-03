@@ -447,6 +447,12 @@ pub enum AlgorithmSpec {
         /// Tiered decision judge consulted for turns the tool signals cannot
         /// decide. Required: the reasoner tier is reachable only through it.
         classifier: StageClassifierConfig,
+        /// Input capabilities of the three answer tiers, filled from the
+        /// targets' `supports_images` declarations when the deployment
+        /// validates. A request a tier cannot serve routes among the tiers
+        /// that can, ahead of the signals, holds, and judge.
+        #[serde(default, skip)]
+        tier_capabilities: libsy::TierCapabilities,
         /// Separate policy for delegated sub-agent work.
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
@@ -2217,6 +2223,7 @@ fn build_algorithm(
             settings,
             picker,
             classifier,
+            tier_capabilities,
             subagents,
             ..
         } => {
@@ -2243,6 +2250,7 @@ fn build_algorithm(
             })?;
             let mut config = settings.stage_config(settings, *picker, threshold);
             config.capable_first_threshold = *capable_first_threshold;
+            config.tier_capabilities = *tier_capabilities;
             config.llm_fallback = Some(classifier.cascade_fallback(
                 route_name,
                 capable_target,

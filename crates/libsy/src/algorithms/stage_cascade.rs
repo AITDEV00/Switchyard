@@ -30,10 +30,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+pub mod eligibility;
+
 use super::fall_through::FallThrough;
 use super::stage::{StageRouterConfig, build_stage_route};
 use crate::Result;
 use crate::core::algorithm::{Algorithm, Driver, RoutingOutcome};
+use eligibility::ModalityGate;
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +59,10 @@ impl StageCascade {
     /// Builds the three-tier cascade over the runtime `efficient`, `capable`,
     /// and `reasoner` models.
     ///
+    /// A request whose modalities a tier declares against routes among the
+    /// eligible tiers only, ahead of the tool-signal override, the capable
+    /// hold, and the decision judge, so no excluded tier can answer it.
+    ///
     /// Errors when the underlying stage configuration is rejected, which
     /// includes a fallback judge that is absent, retains verdicts, or is not a
     /// tiered decision judge.
@@ -72,9 +79,17 @@ impl StageCascade {
                 message: "stage_cascade requires a decision judge with tier choices".to_string(),
             });
         }
-        Ok(Self {
-            route: build_stage_route(config, false)?,
-        })
+        let tier_capabilities = config.tier_capabilities;
+        let mut route = build_stage_route(config, false)?;
+        if tier_capabilities.is_constrained() {
+            // Eligibility leads the cascade. The signal scorer has already run
+            // as a processor, so its escalation facts are in the state the gate
+            // reads: an image turn escalates among the eligible tiers rather
+            // than losing the escalation, and no downstream classifier — the
+            // override, the hold, or the judge — can score an excluded tier.
+            route = route.with_leading_classifier(Arc::new(ModalityGate::new(tier_capabilities)));
+        }
+        Ok(Self { route })
     }
 }
 

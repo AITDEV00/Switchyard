@@ -2313,6 +2313,93 @@ mod tests {
         Ok(())
     }
 
+    /// Without a configured override the caller's effort reaches the upstream
+    /// unchanged on the ordinary OpenAI-compatible formats: a cascade whose
+    /// tiers take the caller's effort verbatim must not rewrite or drop it.
+    #[tokio::test]
+    async fn a_callers_reasoning_effort_is_forwarded_unchanged_on_chat_completions()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "model": "gpt",
+                "reasoning_effort": "medium"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "1",
+                "model": "gpt",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {}
+            })))
+            .mount(&server)
+            .await;
+        let client = TranslatingLlmClient::new(&chat_map(&format!("{}/v1", server.uri())))?;
+        client
+            .call_rewrite_model(
+                wire_request(
+                    json!({
+                        "model": "client-facing",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "reasoning_effort": "medium"
+                    }),
+                    None,
+                    WireFormat::OpenAiChat,
+                )?,
+                Some(&ModelId::from("gpt")),
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_callers_reasoning_effort_is_forwarded_unchanged_on_responses()
+    -> std::result::Result<(), Box<dyn Error + Sync + Send + 'static>> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "model": "gpt",
+                "reasoning": {"effort": "low"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp_1",
+                "object": "response",
+                "model": "gpt",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "ok"}]
+                }],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+            })))
+            .mount(&server)
+            .await;
+        let client = TranslatingLlmClient::new(&responses_map(&format!("{}/v1", server.uri())))?;
+        client
+            .call_rewrite_model(
+                wire_request(
+                    json!({
+                        "model": "client-facing",
+                        "input": [{"role": "user", "content": "hi"}],
+                        "reasoning": {"effort": "low", "summary": "auto"}
+                    }),
+                    None,
+                    WireFormat::OpenAiResponses,
+                )?,
+                Some(&ModelId::from("gpt")),
+            )
+            .await?;
+        Ok(())
+    }
+
     // Covers both a translated request and an Anthropic caller's body sent as is.
     #[tokio::test]
     async fn anthropic_requests_drop_tool_strict_false()
