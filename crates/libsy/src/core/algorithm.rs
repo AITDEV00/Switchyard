@@ -29,6 +29,7 @@ use switchyard_protocol::{
     Response, StopReason,
 };
 
+use crate::algorithms::util::request_facts::RequestCapabilityFacts;
 use crate::{DriverError, LibsyError, Result, State, observability};
 
 /// A boxed, `Send` stream of [`Step`]s — the output of
@@ -53,6 +54,11 @@ pub struct RuntimeModels {
     subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
+    /// Targets every image-carrying completion may go to, when the route
+    /// constrains image input at all. `None` leaves image routing
+    /// unconstrained, which is every route that declares no
+    /// `supports_images = false` target.
+    image_targets: Option<Vec<ModelId>>,
 }
 
 impl RuntimeModels {
@@ -63,6 +69,7 @@ impl RuntimeModels {
             subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
+            image_targets: None,
         }
     }
 
@@ -88,6 +95,41 @@ impl RuntimeModels {
     pub fn with_target_restriction(mut self) -> Self {
         self.has_target_restriction = true;
         self
+    }
+
+    /// Constrains which targets an image-carrying request may be sent to.
+    ///
+    /// The caller supplies the per-target declarations as `(model id, accepts
+    /// images)` pairs; a route whose every target accepts images, or declares
+    /// nothing, stays unconstrained. Both the algorithm's fallback construction
+    /// and the host's candidate loop read the same set, so a failure-driven
+    /// retry cannot reach a target the request's modality would strand.
+    pub fn with_image_targets(mut self, declarations: Vec<(ModelId, bool)>) -> Self {
+        let constrained = declarations.iter().any(|(_, accepts)| !accepts);
+        if constrained {
+            self.image_targets = Some(
+                declarations
+                    .into_iter()
+                    .filter(|(_, accepts)| *accepts)
+                    .map(|(model, _)| model)
+                    .collect(),
+            );
+        }
+        self
+    }
+
+    /// Whether `target` is a legal completion candidate for this request.
+    ///
+    /// A text-only request is unconstrained by modality. An image-carrying
+    /// request may only go to a target that declared it accepts images.
+    pub fn serves_request(&self, request: &Request, target: &ModelId) -> bool {
+        let Some(image_targets) = &self.image_targets else {
+            return true;
+        };
+        if !RequestCapabilityFacts::of(&request.llm_request).has_images {
+            return true;
+        }
+        image_targets.contains(target)
     }
 
     fn check_targets(&self, targets: &[ModelId]) -> Result<()> {
@@ -121,6 +163,24 @@ impl RuntimeModels {
             }
         }
         Ok(())
+    }
+
+    /// Keeps only the targets a completion of `request` may be sent to.
+    ///
+    /// The host calls this before walking a routed outcome's candidates, so
+    /// an algorithm that offered a target the request's modality excludes
+    /// cannot have it served by the completion loop either. The selected
+    /// model keeps its place at the head when it is itself eligible.
+    pub fn filter_request_targets<'a>(
+        &self,
+        request: &Request,
+        targets: impl IntoIterator<Item = &'a ModelId>,
+    ) -> Vec<ModelId> {
+        targets
+            .into_iter()
+            .filter(|target| self.serves_request(request, target))
+            .cloned()
+            .collect()
     }
 
     /// The models in `category`, ordered best-first.
@@ -625,6 +685,21 @@ impl Driver {
             Scope::Parent => self.models.models_for(category),
             Scope::Subagent => self.models.subagent_models_for(category),
         }
+    }
+
+    /// The models in `category` this request may actually be sent to.
+    ///
+    /// A request carrying a modality some targets reject — today, image
+    /// input — must not offer those targets as fallback candidates either:
+    /// a completion failure on the selected target would otherwise retry the
+    /// request on a target that cannot serve it. Text-only requests keep the
+    /// full category, unchanged.
+    pub fn eligible_models_for(&self, category: &Category, request: &Request) -> Vec<ModelId> {
+        self.models_for(category)
+            .iter()
+            .filter(|model| self.models.serves_request(request, model))
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn for_judge(&self, judge: ModelId) -> Self {

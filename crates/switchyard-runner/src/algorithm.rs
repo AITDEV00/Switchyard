@@ -1593,6 +1593,28 @@ impl AlgorithmSpec {
         }
         Ok((algorithm, models))
     }
+
+    /// [`build_with_runtime_models`](Self::build_with_runtime_models), with
+    /// each target's `supports_images` declaration carried onto the runtime
+    /// groups, so both the algorithm's fallback construction and the host's
+    /// completion loop can honor it.
+    pub fn build_with_target_capabilities(
+        &self,
+        route_name: &str,
+        targets: &BTreeMap<String, ModelId>,
+        supports_images: &BTreeMap<String, bool>,
+    ) -> AlgorithmResult<(Arc<dyn Algorithm>, RuntimeModels)> {
+        let (algorithm, models) = self.build_with_runtime_models(route_name, targets)?;
+        let declared = self
+            .callable_target_names()
+            .into_iter()
+            .filter_map(|name| {
+                let accepts = *supports_images.get(name)?;
+                Some((targets.get(name)?.clone(), accepts))
+            })
+            .collect::<Vec<_>>();
+        Ok((algorithm, models.with_image_targets(declared)))
+    }
 }
 
 /// One route's target names, grouped by category and by routing scope.

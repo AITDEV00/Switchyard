@@ -173,11 +173,23 @@ impl FallThrough {
                 // alternatives to the model the classifier picked, in the order it ranked
                 // them. Every other runtime target follows as a last resort, so a route
                 // whose category holds one model still fails over to the other tier.
-                let chosen = driver.models_for(score.category.as_ref().unwrap_or(&Category::Any));
+                //
+                // Every list is filtered by what this request may be sent to: a
+                // request carrying a modality some targets reject must not offer
+                // those targets as completion candidates, or a failure on the
+                // selected target would retry it on a target that cannot serve it.
+                let chosen = score
+                    .category
+                    .as_ref()
+                    .map(|category| driver.eligible_models_for(category, &request))
+                    .unwrap_or_default();
                 let mut fallback_models: Vec<ModelId> = Vec::new();
-                for candidate in chosen.iter().chain(driver.models_for(&Category::Any)) {
-                    if *candidate != target && !fallback_models.contains(candidate) {
-                        fallback_models.push(candidate.clone());
+                for candidate in chosen
+                    .into_iter()
+                    .chain(driver.eligible_models_for(&Category::Any, &request))
+                {
+                    if candidate != target && !fallback_models.contains(&candidate) {
+                        fallback_models.push(candidate);
                     }
                 }
                 let mut outcome = RoutingOutcome::route_to(target, fallback_models, request);

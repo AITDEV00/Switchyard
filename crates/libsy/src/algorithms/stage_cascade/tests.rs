@@ -649,3 +649,101 @@ async fn an_unconstrained_cascade_keeps_routing_image_turns_to_the_judge_tier() 
     .await;
     assert_eq!(selected, CAPABLE);
 }
+
+#[tokio::test]
+async fn fallback_candidates_on_an_image_turn_exclude_the_text_only_tier() {
+    // The reviewer's core case at the routing layer: an image turn routed to
+    // the vision-capable tier must carry fallback candidates that never
+    // include the text-only tier, so a completion failure on the selected
+    // tier cannot strand the request on a target that rejects images.
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(EFFICIENT);
+    let models = Arc::new(
+        RuntimeModels::new(runtime_models()).with_image_targets(vec![
+            (target(EFFICIENT), true),
+            (target(CAPABLE), false),
+            (target(REASONER), true),
+        ]),
+    );
+    let outcome = crate::drive(
+        vision_constrained_cascade(),
+        image_request(vec![screenshot_block()]),
+        models,
+        recorder.serve(),
+    )
+    .await
+    .expect("drive succeeds");
+    let candidates = outcome.selected_model_ids.clone();
+    assert_eq!(
+        candidates,
+        vec![target(EFFICIENT), target(REASONER)],
+        "image fallback candidates must exclude the text-only tier"
+    );
+    assert!(
+        !candidates.contains(&target(CAPABLE)),
+        "the text-only tier must never be an image candidate"
+    );
+}
+
+#[tokio::test]
+async fn fallback_candidates_on_a_text_turn_keep_the_full_ordering() {
+    // The same constrained route: a text turn keeps the original candidate
+    // construction, so ordinary text behavior is unchanged.
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(EFFICIENT);
+    let models = Arc::new(
+        RuntimeModels::new(runtime_models()).with_image_targets(vec![
+            (target(EFFICIENT), true),
+            (target(CAPABLE), false),
+            (target(REASONER), true),
+        ]),
+    );
+    let outcome = crate::drive(
+        vision_constrained_cascade(),
+        session_request("summarize the meeting notes"),
+        models,
+        recorder.serve(),
+    )
+    .await
+    .expect("drive succeeds");
+    assert_eq!(
+        outcome.selected_model_ids,
+        vec![target(EFFICIENT), target(CAPABLE), target(REASONER)],
+        "text fallback candidates keep the original ordering"
+    );
+}
+
+#[tokio::test]
+async fn a_reasoner_only_vision_chain_offers_only_reasoner_candidates() {
+    // When efficient and capable both reject images, the routed image turn
+    // lands on the reasoner tier and its fallback list is empty rather than
+    // reaching back for a tier that cannot serve the request.
+    let mut config = cascade_config();
+    config.tier_capabilities = TierCapabilities {
+        efficient_vision: Some(false),
+        capable_vision: Some(false),
+        reasoner_vision: Some(true),
+    };
+    let algorithm = Arc::new(StageCascade::new(config).expect("test config is valid"));
+    let recorder = Arc::new(Recorder::default());
+    let models = Arc::new(
+        RuntimeModels::new(runtime_models()).with_image_targets(vec![
+            (target(EFFICIENT), false),
+            (target(CAPABLE), false),
+            (target(REASONER), true),
+        ]),
+    );
+    let outcome = crate::drive(
+        algorithm,
+        image_request(vec![screenshot_block()]),
+        models,
+        recorder.serve(),
+    )
+    .await
+    .expect("drive succeeds");
+    assert_eq!(
+        outcome.selected_model_ids,
+        vec![target(REASONER)],
+        "a reasoner-only vision chain has no other eligible candidate"
+    );
+}

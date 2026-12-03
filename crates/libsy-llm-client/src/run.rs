@@ -69,7 +69,7 @@ pub async fn run(
     let outcome = match clients.stored_state_owner(&request) {
         Some(owner) => Ok(continue_on(owner, &algorithm_name, request)),
         None => {
-            drive(Arc::clone(&algorithm), request, models, {
+            drive(Arc::clone(&algorithm), request, Arc::clone(&models), {
                 let routing_observations = routing_observations.clone();
                 move |call| serve(routing_clients.clone(), call, routing_observations.clone())
             })
@@ -102,6 +102,17 @@ pub async fn run(
         let served_model = clients.provider_model(served_model).clone();
         metrics::observe_routed_request(&algorithm_name, &served_model, None, result)
     } else {
+        // A candidate the request's modality excludes must never be served,
+        // whatever offered it: the algorithm's own fallback list, a queue
+        // policy's reordering, or error recovery. Filtering here is the last
+        // gate every completion passes through, buffered or streamed.
+        let candidates =
+            models.filter_request_targets(&outcome.request, &outcome.selected_model_ids);
+        if candidates.is_empty() {
+            return Err(LibsyError::AlgorithmError {
+                message: "request carries input no routed target can serve".to_string(),
+            });
+        }
         let observe = |observation| {
             if let Some(observer) = &observer {
                 observer(RunObservation::AnswerCall(observation));
@@ -113,7 +124,7 @@ pub async fn run(
             &outcome.request,
             outcome.fallback_request.as_ref(),
             &outcome.candidate_requests,
-            &outcome.selected_model_ids,
+            &candidates,
             &observe,
         )
         .await
@@ -1152,8 +1163,9 @@ mod tests {
     use http::StatusCode;
     use switchyard_libsy::{Driver, RoutingOutcome};
     use switchyard_protocol::{
-        ContentBlock, LlmResponse, LlmResponseChunk, LlmResponseStreamEvent, Message, Role,
-        ToolResult, completion_text, text_request, text_response,
+        AggLlmResponse, ContentBlock, ImageSource, LlmResponse, LlmResponseChunk,
+        LlmResponseStreamEvent, Message, Role, ToolResult, completion_text, text_request,
+        text_response,
     };
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -3004,6 +3016,376 @@ mod tests {
         assert_eq!(completion_text(&aggregate), "");
         Ok(())
     }
+    /// A request carrying one image, as a routing cascade would receive it.
+    fn image_request() -> Request {
+        let mut llm_request = text_request(Some("auto".to_string()), "describe this");
+        llm_request.messages = vec![Message::new(
+            Role::User,
+            vec![
+                ContentBlock::Text {
+                    text: "describe this".to_string(),
+                },
+                ContentBlock::Image {
+                    source: ImageSource::Base64 {
+                        media_type: Some("image/png".to_string()),
+                        data: "aGVsbG8=".to_string(),
+                    },
+                },
+            ],
+        )];
+        Request {
+            llm_request,
+            raw_request: None,
+            metadata: None,
+        }
+    }
+
+    /// Runtime groups where `glance` (the GLM stand-in) declares it rejects
+    /// images while the vision tiers accept them, mirroring a switchyard.toml
+    /// route's `supports_images` declarations.
+    fn vision_constrained_models() -> Arc<RuntimeModels> {
+        Arc::new(
+            RuntimeModels::new(HashMap::from([(
+                Category::Any,
+                vec![
+                    ModelId::from("vision"),
+                    ModelId::from("glance"),
+                    ModelId::from("reasoner"),
+                ],
+            )]))
+            .with_image_targets(vec![
+                (ModelId::from("vision"), true),
+                (ModelId::from("glance"), false),
+                (ModelId::from("reasoner"), true),
+            ]),
+        )
+    }
+
+    /// Serves every target but fails the first candidate with the given
+    /// error class, recording each attempt so a skipped candidate shows.
+    struct VisionFailureClient {
+        failure: FirstOutcome,
+        calls: Mutex<Vec<ModelId>>,
+    }
+
+    #[async_trait]
+    impl RoutedLlmClient for VisionFailureClient {
+        async fn call(&self, request: Request) -> std::result::Result<Response, LlmClientError> {
+            let model = request.model_id().unwrap_or_default();
+            self.calls.lock().push(model.clone());
+            if model == "vision" {
+                return match self.failure {
+                    FirstOutcome::ContextWindow => Err(LlmClientError::ContextWindowExceeded {
+                        model,
+                        message: "too long".to_string(),
+                    }),
+                    FirstOutcome::ContentPolicy(status) => Err(LlmClientError::UpstreamHttp {
+                        status,
+                        body: "unavailable".to_string(),
+                        headers: Box::default(),
+                    }),
+                    FirstOutcome::Unauthorized => Err(LlmClientError::UpstreamHttp {
+                        status: StatusCode::UNAUTHORIZED,
+                        body: "unauthorized".to_string(),
+                        headers: Box::default(),
+                    }),
+                    FirstOutcome::StreamSuccess => Ok(stream_response(vec![
+                        LlmResponseChunk::TextDelta {
+                            index: 0,
+                            text: "streamed".to_string(),
+                        },
+                        LlmResponseChunk::MessageStop {
+                            reason: Some("stop".to_string()),
+                        },
+                    ])),
+                    FirstOutcome::MidStreamError => Ok(stream_response(vec![
+                        LlmResponseChunk::TextDelta {
+                            index: 0,
+                            text: "partial".to_string(),
+                        },
+                        LlmResponseChunk::StreamError {
+                            message: "stream failed".to_string(),
+                        },
+                        LlmResponseChunk::MessageStop {
+                            reason: Some("stop".into()),
+                        },
+                    ])),
+                };
+            }
+            Ok(Response {
+                llm_response: LlmResponse::Agg(AggLlmResponse {
+                    id: Some("candidate_response".into()),
+                    ..text_response(Some(model.to_string()), model)
+                }),
+                metadata: None,
+                upstream_headers: http::HeaderMap::new(),
+            })
+        }
+    }
+
+    /// Runs an image request through the real completion loop with the vision
+    /// tier first, the text-only tier second, and the reasoner tier third.
+    async fn run_vision_recovery(
+        failure: FirstOutcome,
+        streaming: bool,
+    ) -> Result<(ModelId, Vec<ModelId>)> {
+        let client = Arc::new(VisionFailureClient {
+            failure,
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut request = image_request();
+        request.llm_request.stream = streaming;
+        let result = run(
+            Arc::new(CandidateAlgorithm {}),
+            ClientRouter::single(client.clone()),
+            request,
+            vision_constrained_models(),
+            None,
+        )
+        .await;
+        let calls = std::mem::take(&mut *client.calls.lock());
+        let (_, response) = result?;
+        Ok((response.served_model().cloned().unwrap_or_default(), calls))
+    }
+
+    #[tokio::test]
+    async fn a_failed_vision_candidate_never_falls_back_to_the_text_only_target() -> Result<()> {
+        // The reviewer's case: the image-capable tier fails, and the recovery
+        // walk must skip the text-only target entirely.
+        for failure in [
+            FirstOutcome::ContextWindow,
+            FirstOutcome::ContentPolicy(StatusCode::from_u16(503).expect("503")),
+        ] {
+            let (served, calls) = run_vision_recovery(failure, false).await?;
+            assert_eq!(
+                calls,
+                [ModelId::from("vision"), ModelId::from("reasoner")],
+                "image recovery must skip the text-only target"
+            );
+            assert_eq!(served, ModelId::from("reasoner"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transport_failures_on_a_vision_candidate_still_skip_the_text_only_target() -> Result<()>
+    {
+        let server = MockServer::start().await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed_calls = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                observed_calls.lock().push(model.clone());
+                if model == "vision" {
+                    // Connection-level failure: refused on a dead port would be flaky;
+                    // a 503 is the transport-class unavailability the loop retries on.
+                    ResponseTemplate::new(503).set_body_string("unavailable")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "id": "answer",
+                        "model": "reasoner",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {}
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        let backend = || {
+            Backend::OpenAiChat(HttpBackendConfig {
+                base_url: format!("{}/v1", server.uri()),
+                api_key: None,
+                forward_auth: false,
+                extra_headers: BTreeMap::new(),
+                extra_body: BTreeMap::new(),
+                omit_body_fields: BTreeSet::new(),
+                reasoning_effort: None,
+                max_retries: 0,
+                failure_cooldown: std::time::Duration::ZERO,
+                timeout: None,
+            })
+        };
+        let client = Arc::new(
+            TranslatingLlmClient::new(&[
+                ModelConfig::new("vision", backend(), None),
+                ModelConfig::new("glance", backend(), None),
+                ModelConfig::new("reasoner", backend(), None),
+            ])
+            .map_err(|error| LibsyError::external("building test client", error))?,
+        );
+        let (_, response) = run(
+            Arc::new(CandidateAlgorithm {}),
+            ClientRouter::single(client),
+            image_request(),
+            vision_constrained_models(),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            calls.lock().clone(),
+            ["vision", "reasoner"],
+            "transport recovery must skip the text-only target"
+        );
+        assert_eq!(
+            response.served_model().map(ModelId::as_str),
+            Some("reasoner")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_stream_establishment_on_a_vision_request_skips_the_text_only_target()
+    -> Result<()> {
+        // Stream-handle receipt normally ends candidate selection; when the
+        // stream itself fails to establish, the next eligible candidate, and
+        // only that, is tried.
+        let server = MockServer::start().await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed_calls = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or(serde_json::Value::Null);
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                observed_calls.lock().push(model.clone());
+                if model == "vision" {
+                    ResponseTemplate::new(503).set_body_string("unavailable")
+                } else {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string("data: {\"id\":\"turn\",\"model\":\"reasoner\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"turn\",\"model\":\"reasoner\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                }
+            })
+            .mount(&server)
+            .await;
+        let backend = || {
+            Backend::OpenAiChat(HttpBackendConfig {
+                base_url: format!("{}/v1", server.uri()),
+                api_key: None,
+                forward_auth: false,
+                extra_headers: BTreeMap::new(),
+                extra_body: BTreeMap::new(),
+                omit_body_fields: BTreeSet::new(),
+                reasoning_effort: None,
+                max_retries: 0,
+                failure_cooldown: std::time::Duration::ZERO,
+                timeout: None,
+            })
+        };
+        let client = Arc::new(
+            TranslatingLlmClient::new(&[
+                ModelConfig::new("vision", backend(), None),
+                ModelConfig::new("glance", backend(), None),
+                ModelConfig::new("reasoner", backend(), None),
+            ])
+            .map_err(|error| LibsyError::external("building test client", error))?,
+        );
+        let mut request = image_request();
+        request.llm_request.stream = true;
+        let (_, response) = run(
+            Arc::new(CandidateAlgorithm {}),
+            ClientRouter::single(client),
+            request,
+            vision_constrained_models(),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            calls.lock().clone(),
+            ["vision", "reasoner"],
+            "streaming recovery must skip the text-only target"
+        );
+        let aggregate = response
+            .llm_response
+            .into_agg()
+            .await
+            .map_err(|source| LibsyError::client_call("reasoner", source))?;
+        assert_eq!(completion_text(&aggregate), "ok");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_text_request_keeps_every_original_candidate_under_image_constraints() -> Result<()> {
+        // The same constrained route must not narrow text behavior: the
+        // recovery walk still reaches the text-only target.
+        let client = Arc::new(VisionFailureClient {
+            failure: FirstOutcome::ContextWindow,
+            calls: Mutex::new(Vec::new()),
+        });
+        let result = run(
+            Arc::new(CandidateAlgorithm {}),
+            ClientRouter::single(client.clone()),
+            request(),
+            vision_constrained_models(),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            &*client.calls.lock(),
+            &[ModelId::from("vision"), ModelId::from("glance")],
+            "text recovery reaches the text-only target and stops when it serves"
+        );
+        assert_eq!(result.1.served_model(), Some(&ModelId::from("glance")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_image_request_with_no_remaining_eligible_target_fails_without_any_call()
+    -> Result<()> {
+        // Only the first tier accepts images here, and it is failing: the
+        // request must end in a routing error, never reach the text-only
+        // target, and still report the tier's own failure honestly.
+        let client = Arc::new(VisionFailureClient {
+            failure: FirstOutcome::ContextWindow,
+            calls: Mutex::new(Vec::new()),
+        });
+        let models = Arc::new(
+            RuntimeModels::new(HashMap::from([(
+                Category::Any,
+                vec![ModelId::from("vision"), ModelId::from("glance")],
+            )]))
+            .with_image_targets(vec![
+                (ModelId::from("vision"), true),
+                (ModelId::from("glance"), false),
+            ]),
+        );
+        let result = run(
+            Arc::new(CandidateAlgorithm {}),
+            ClientRouter::single(client.clone()),
+            image_request(),
+            models,
+            None,
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("no eligible target remains; expected a failure"),
+        };
+        assert!(
+            matches!(
+                &error,
+                LibsyError::ClientCall {
+                    source: LlmClientError::ContextWindowExceeded { .. },
+                    ..
+                }
+            ),
+            "the original failure surfaces, not a silent skip: {error}"
+        );
+        assert_eq!(
+            &*client.calls.lock(),
+            &[ModelId::from("vision")],
+            "the text-only target must never be attempted"
+        );
+        Ok(())
+    }
+
     struct MediaFailureClient {
         fail_efficient: bool,
         status: StatusCode,

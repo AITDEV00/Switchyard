@@ -253,8 +253,17 @@ fn build_resolved_algorithm<'a>(
         .map(|(name, target)| ((*name).to_owned(), ModelId::from(target.name)))
         .chain(decisions.map(|(name, model)| (name.to_owned(), model.clone())))
         .collect();
+    let supports_images = targets
+        .iter()
+        .filter_map(|(name, target)| {
+            target
+                .config
+                .supports_images
+                .map(|accepts| ((*name).to_owned(), accepts))
+        })
+        .collect();
     let (algorithm, models) = algorithm
-        .build_with_runtime_models(route_name, &model_ids)
+        .build_with_target_capabilities(route_name, &model_ids, &supports_images)
         .map_err(|error| RunnerError::configuration_source(error.to_string(), error))?;
     let provider_models = targets
         .values()
@@ -810,9 +819,18 @@ impl DeploymentConfig {
                     "route {route_name} context_window must be greater than zero"
                 )));
             }
+            let supports_images = self
+                .targets
+                .iter()
+                .filter_map(|(name, target)| {
+                    target
+                        .supports_images
+                        .map(|accepts| (name.clone(), accepts))
+                })
+                .collect();
             let (algorithm, models) = config
                 .algorithm
-                .build_with_runtime_models(route_name, &targets)
+                .build_with_target_capabilities(route_name, &targets, &supports_images)
                 .map_err(|error| RunnerError::configuration_source(error.to_string(), error))?;
             let models = models.with_provider_models(
                 config
