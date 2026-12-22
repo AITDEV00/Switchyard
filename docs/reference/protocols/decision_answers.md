@@ -15,6 +15,7 @@ values. Each answer separates its value from optional provider confidence.
 | <a href="../../../rust/switchyard_protocol/decision/struct.DecisionResponse.html#structfield.answers"><code>DecisionResponse.answers: BTreeMap&lt;String, DecisionAnswer&gt;</code></a> | Answers matched by question ID. | `answers` object | `answers[]`, identified by `name` |
 | <a href="../../../rust/switchyard_protocol/decision/struct.DecisionAnswer.html#structfield.value"><code>DecisionAnswer.value: DecisionValue</code></a> | Typed estimate matching the question's kind. | `noul`, `choice`, or `score` | `probability`, `choice`, or `score` |
 | <a href="../../../rust/switchyard_protocol/decision/struct.DecisionAnswer.html#structfield.provider_confidence"><code>DecisionAnswer.provider_confidence: Option&lt;ProviderConfidence&gt;</code></a> | Provider-specific confidence with its own scale and meaning. | Optional `confidence` | Optional `confidence` |
+| <a href="../../../rust/switchyard_protocol/decision/struct.DecisionAnswer.html#structfield.citations"><code>DecisionAnswer.citations: Option&lt;Vec&lt;DecisionCitation&gt;&gt;</code></a> | Optional bounded references to supplied context backing the answer. Absent citations are omitted from serialization. | Optional `citations` | Optional `citations` |
 | <a href="../../../rust/switchyard_protocol/decision/struct.DecisionResponse.html#structfield.usage"><code>DecisionResponse.usage: Usage</code></a> | Available token counts; absent counts remain unknown. | Deserialized into <a href="../../../rust/switchyard_protocol/llm/struct.Usage.html"><code>Usage</code></a> | Counts normalized into <a href="../../../rust/switchyard_protocol/llm/struct.Usage.html"><code>Usage</code></a>, separating cache reads and writes from aggregate input |
 
 ## Answer values
@@ -33,6 +34,24 @@ answer does not imply probability zero or one.
 <a href="../../../rust/switchyard_protocol/decision/struct.Probability.html"><code>Probability</code></a>, <a href="../../../rust/switchyard_protocol/decision/struct.ScoreValue.html"><code>ScoreValue</code></a>, and <a href="../../../rust/switchyard_protocol/decision/struct.ProviderConfidence.html"><code>ProviderConfidence</code></a> are public numeric wrappers.
 Their stated ranges and meanings are contracts, not validation performed by
 their constructors. Keep answer probability separate from provider confidence.
+
+## Citations
+
+<a href="../../../rust/switchyard_protocol/decision/struct.DecisionAnswer.html#structfield.citations"><code>DecisionAnswer.citations</code></a> is optional and bounded. An answer without
+citations parses and serializes without a `citations` field, so older answers
+remain compatible. Each citation is one of:
+
+| Variant | Fields | Meaning |
+|---|---|---|
+| `Message` | `index`, optional `block`, optional `reason_code` | A supplied input item, optionally narrowed to one content block. `index` is zero-based into the input items; `block` is zero-based within the item. |
+| `Evidence` | `id`, optional `reason_code` | A supplied tool call or result, named by its tool-call ID. |
+
+Citations name positions or identifiers in the request input rather than copying
+content, so they stay bounded and privacy-safe. A decision answer carries at most
+`8` citations (`MAX_DECISION_CITATIONS`), a `reason_code` of at most `64` bytes,
+and an evidence `id` of at most `128` bytes. Both the System One and OpenAI
+Decision adapters reject malformed citation shapes and answers over these bounds
+with a response-translation error.
 
 ## Matching and errors
 

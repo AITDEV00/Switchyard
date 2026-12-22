@@ -103,8 +103,11 @@ impl ShadowDispatcher {
         }
     }
 
-    fn lane(&self, config: &StageCascadeShadowConfig) -> Arc<ShadowLane> {
-        let key = format!("{}:{}", config.max_concurrency, config.max_queue_depth);
+    fn lane(&self, plan_fingerprint: &str, config: &StageCascadeShadowConfig) -> Arc<ShadowLane> {
+        let key = format!(
+            "{}:{}:{}",
+            plan_fingerprint, config.max_concurrency, config.max_queue_depth
+        );
         let mut lanes = self.inner.lanes.lock();
         if let Some(lane) = lanes.get(&key) {
             return Arc::clone(lane);
@@ -238,7 +241,7 @@ impl ShadowDispatcher {
             return;
         }
 
-        let lane = self.lane(context.config);
+        let lane = self.lane(&context.proposal.plan_fingerprint, context.config);
         let admission = {
             let mut queued = lane.queued.lock();
             match Arc::clone(&lane.slots).try_acquire_owned() {

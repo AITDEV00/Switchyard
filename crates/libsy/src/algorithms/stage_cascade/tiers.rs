@@ -591,6 +591,10 @@ impl Processor for TierStageClassifier {
                     reversals: ledger.reversals,
                     pinned: ledger.pinned,
                     failing_set: &observation.failing_set,
+                    semantic_actions: state
+                        .tool_signals
+                        .as_ref()
+                        .map(|signals| signals.semantic_actions),
                 };
                 observer.emit_decision(request, &decision_observation);
                 state.extra.insert(

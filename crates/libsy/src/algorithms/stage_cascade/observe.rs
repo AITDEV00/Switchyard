@@ -13,7 +13,7 @@ use switchyard_protocol::Request;
 
 use super::ledger::OutcomeClass;
 use super::shadow::ShadowOutcome;
-use crate::algorithms::util::tool_signals::FailingSet;
+use crate::algorithms::util::tool_signals::{FailingSet, SemanticActionSignals};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -47,6 +47,24 @@ pub struct DecisionObservation<'a> {
     pub reversals: u32,
     pub pinned: bool,
     pub failing_set: &'a FailingSet,
+    pub semantic_actions: Option<SemanticActionSignals>,
+}
+
+fn semantic_actions_event(semantic: Option<SemanticActionSignals>) -> serde_json::Value {
+    let Some(semantic) = semantic else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "action_rounds": semantic.action_rounds,
+        "action_kind_count": semantic.action_kind_count,
+        "distinct_targets": semantic.distinct_targets,
+        "edited_files": semantic.edited_files,
+        "edited_files_read_before": semantic.edited_files_read_before,
+        "uncovered_edits": semantic.uncovered_edits,
+        "repeated_read_incidents": semantic.repeated_read_incidents,
+        "stale_read_incidents": semantic.stale_read_incidents,
+        "loop_repeated_read": semantic.loop_repeated_read,
+    })
 }
 
 /// Bounded non-blocking emitter for routing and shadow observation events.
@@ -168,6 +186,7 @@ impl ObservationEmitter {
             "reversals": observation.reversals,
             "pinned": observation.pinned,
             "failing_set": self.failing_set_summary(observation.failing_set),
+            "semantic_actions": semantic_actions_event(observation.semantic_actions),
             "capacity_header_present": capacity_header_present,
             "judge_called": observation.judge_called,
             "refs": self.refs(request),
@@ -195,6 +214,7 @@ impl ObservationEmitter {
             "policy_fingerprint": event["policy_fingerprint"],
             "refs": event["refs"],
             "failing_set": event["failing_set"],
+            "semantic_actions": event["semantic_actions"],
             "timestamp_ms": event["timestamp_ms"],
         })
         .to_string()
@@ -232,6 +252,7 @@ impl ObservationEmitter {
             "policy_fingerprint": context["policy_fingerprint"],
             "refs": context["refs"],
             "failing_set": context["failing_set"],
+            "semantic_actions": context["semantic_actions"],
             "decision_timestamp_ms": context["timestamp_ms"],
             "final_reply": final_reply,
             "outcome_class": format!("{outcome:?}"),
@@ -421,6 +442,17 @@ mod tests {
             reversals: 0,
             pinned: false,
             failing_set: &UNKNOWN_FAILING_SET,
+            semantic_actions: Some(SemanticActionSignals {
+                action_rounds: 3,
+                action_kind_count: 2,
+                distinct_targets: 4,
+                edited_files: 1,
+                edited_files_read_before: 1,
+                uncovered_edits: 0,
+                repeated_read_incidents: 0,
+                stale_read_incidents: 0,
+                loop_repeated_read: false,
+            }),
         }
     }
 
@@ -493,6 +525,7 @@ mod tests {
         assert_eq!(value["decision_id"], observation.decision_id);
         assert_eq!(value["final_reply"], true);
         assert_eq!(value["input_tokens"], 10);
+        assert_eq!(value["semantic_actions"]["action_rounds"], 3);
         assert!(!line.contains("session-secret"));
     }
 

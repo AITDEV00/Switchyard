@@ -253,6 +253,19 @@ impl TestHarness {
         Result<(ModelId, Response), LibsyError>,
         mpsc::Receiver<String>,
     ) {
+        self.run_on_route(shadow_config, request, "balanced tier")
+            .await
+    }
+
+    async fn run_on_route(
+        &self,
+        shadow_config: StageCascadeShadowConfig,
+        request: Request,
+        route_description: &str,
+    ) -> (
+        Result<(ModelId, Response), LibsyError>,
+        mpsc::Receiver<String>,
+    ) {
         let (sender, receiver) = mpsc::sync_channel(64);
         let emitter = Arc::new(ObservationEmitter::with_sender(
             sender,
@@ -280,7 +293,7 @@ impl TestHarness {
                     id: SHADOW.to_string(),
                     category: SHADOW.parse().expect("category"),
                     rank: 10,
-                    description: "balanced tier".into(),
+                    description: route_description.into(),
                     supports_images: Some(true),
                     supports_audio: None,
                     supports_video: None,
@@ -573,6 +586,62 @@ async fn shadow_concurrency_and_queue_bounds_drop_excess_work() {
     assert_eq!(second["outcome"], "completed");
     assert_eq!(max_active.load(Ordering::SeqCst), 1);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn shadow_lanes_are_isolated_per_route_plan() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = tokio_mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    let test_harness = build_harness(
+        Arc::new(PrimaryClient {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(BlockingShadowClient {
+            calls: Arc::clone(&calls),
+            active,
+            max_active,
+            started: started_tx,
+            release: Arc::clone(&release),
+        }),
+    );
+    let bounded = StageCascadeShadowConfig {
+        max_concurrency: 1,
+        max_queue_depth: 1,
+        timeout_ms: 5000,
+        ..config()
+    };
+
+    let (first_result, first_events) = test_harness.run(bounded.clone(), request()).await;
+    assert!(first_result.is_ok());
+    tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("first call must start")
+        .expect("started channel open");
+    let (second_result, second_events) = test_harness.run(bounded.clone(), request()).await;
+    assert!(second_result.is_ok());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let (other_result, other_events) = test_harness
+        .run_on_route(bounded, request(), "balanced tier alternate route")
+        .await;
+    assert!(other_result.is_ok());
+    tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("other route must have its own shadow lane")
+        .expect("started channel open");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    release.add_permits(3);
+    let first = next_shadow_event(&first_events).await;
+    let second = next_shadow_event(&second_events).await;
+    let other = next_shadow_event(&other_events).await;
+    assert_eq!(first["outcome"], "completed");
+    assert_eq!(second["outcome"], "completed");
+    assert_eq!(other["outcome"], "completed");
 }
 
 #[tokio::test]

@@ -598,6 +598,80 @@ turn.
 | `handoff_notes` | No | unset | Same as `stage_router`. |
 | `classifier` | Yes | — | Tiered decision judge. Its `decision` choices must be exactly `efficient`, `capable`, and `reasoner`, one per target, or the route refuses to load. `classifier.decision.cutoff` and `classifier.decision.apply_cutoff_to` are rejected: the judge selects a tier by the chosen option, so the binary cutoff has no meaning here. `instructions` defaults to a packaged prompt that reserves `reasoner` for genuinely reasoning-heavy turns. The rest of the `stage_router` judge table applies unchanged. |
 | `subagents` | No | unset | Same as `stage_router`. |
+| `policy` | No | unset | Versioned policy and bounded shadow settings. See [Stage-cascade policy and shadow](#stage-cascade-policy-and-shadow). |
+
+### `stage_cascade_tiers`
+
+A generic N-tier stage cascade. The tiers are configuration data rather than
+hardcoded `efficient`, `capable`, and `reasoner` names, so a route can declare
+any number of tiers from `1` to `16` and add or remove tiers without a code
+change. The tool signals, holds, picker default, hard capability filtering, and
+fall-open behavior match `stage_cascade`. The judge is a tiered decision model
+whose choices name every configured tier, optionally plus `abstain` or
+`insufficient_evidence`.
+
+| Key | Required | Default | Meaning |
+|---|:---:|---|---|
+| `tiers` | Yes | — | Array of tier tables. At least one tier is required; table order is the default rank order (`0`, `10`, `20`, ...). |
+| `tiers[].id` | Yes | — | Route-scoped tier identifier, distinct from the target name and from reserved names (`any`, `judge`). |
+| `tiers[].target` | Yes | — | Target name from the route's `[targets]` table. |
+| `tiers[].category` | No | tier ID | Runtime category name. Reserved category names map to built-in categories; other names map to named categories. |
+| `tiers[].rank` | No | table order times 10 | Ascending policy rank in capability order. |
+| `tiers[].description` | No | generated | Tier description shown to the decision judge and in routing observations. |
+| `tiers[].supports_images` | No | inferred | Whether the tier accepts image input. Inferred from target declarations when unset. |
+| `tiers[].supports_audio` | No | inferred | Whether the tier accepts audio input. |
+| `tiers[].supports_video` | No | inferred | Whether the tier accepts video input. |
+| `tiers[].supports_files` | No | inferred | Whether the tier accepts file attachments. |
+| `tiers[].supports_tools` | No | inferred | Whether the tier accepts tool declarations and tool use. |
+| `tiers[].context_limit_tokens` | No | inferred | Declared context window limit in tokens. |
+| `tiers[].soft_capabilities` | No | `{}` | Declared soft capability proficiency in `0..=1`; never expands hard eligibility. |
+| `tiers[].judge_only` | No | `false` | The tier may be selected only by the judge or an allowed hard requirement. |
+| `tiers[].allow_hard_forced_judge_only` | No | `false` | Allow hard eligibility to force this judge-only tier. |
+| `tiers[].default` | No | `false` | Marks this tier as the route default. At most one tier may set it. |
+| `default_tier` | No | lowest-ranked non-judge-only tier | Tier used when deterministic policy has no stronger signal. It must name a non-judge-only tier. |
+| `picker` | No | `efficient_first` | Picker mode: `efficient_first` or `capable_first`. |
+| `confidence_threshold` | No | `0.5` | Signal confidence required for a decisive pick. In `[0, 1]`. Also accepts the alias `efficient_first_threshold`. |
+| `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
+| `compaction_override` | No | `true` | Same compaction override as `stage_router`. |
+| `capable_hold_turns` | No | `2` | Same capable hold as `stage_router`. |
+| `efficient_hold_turns` | No | unset | Same efficient hold as `stage_router`. |
+| `handoff_notes` | No | unset | Same as `stage_router`. |
+| `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
+| `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
+| `tool_semantics.*` | No | `[]` | Same as `stage_router`. |
+| `classifier` | Yes | — | Decision judge for the tiers. `classifier.decision` is required and must be a decision judge; `cutoff` and `apply_cutoff_to` are rejected. Its choices must name every tier ID, optionally plus `abstain` or `insufficient_evidence`. Default choices are generated from the tier IDs and descriptions. |
+| `policy` | No | unset | Versioned policy and bounded shadow settings. See [Stage-cascade policy and shadow](#stage-cascade-policy-and-shadow). |
+| `subagents` | No | unset | Same as `stage_router`. |
+
+### Stage-cascade policy and shadow
+
+Both `stage_cascade` and `stage_cascade_tiers` accept a `[routes.<name>.policy]`
+table. Omitting it keeps the defaults below.
+
+| Key | Required | Default | Meaning |
+|---|:---:|---|---|
+| `version` | No | `1` | Policy schema version. Must be `1`. |
+| `mode` | No | `enforce` | `enforce` applies decisions, `shadow` serves the current or default tier and records the alternate, `observe` serves the current or default tier and records evidence only. |
+| `min_recovery_streak` | No | `2` | Consecutive recovery observations required before de-escalating. `1..=10`. |
+| `max_switches_per_agent` | No | `4` | Maximum tier switches retained per agent. Must be greater than zero and at most `max_switches_per_session`. |
+| `max_switches_per_session` | No | `8` | Maximum tier switches retained per session across agents. Must be greater than zero. |
+| `max_candidates` | No | `8` | Maximum candidate tiers sent to the judge or recorded. `2..=16`. |
+| `max_escalations_per_minute` | No | `16` | Conservative escalation admission budget per minute when capacity is unknown. `1..=10000`. |
+
+In `shadow` mode, add `[routes.<name>.policy.shadow]`. The table validates in any
+mode, but only shadow mode dispatches shadow calls.
+
+| Key | Required | Default | Meaning |
+|---|:---:|---|---|
+| `sample_rate` | No | `1.0` | Fraction of eligible proposals to shadow, in `[0, 1]`. |
+| `max_concurrency` | No | `2` | In-flight shadow calls allowed per route plan. `1..=64`. |
+| `max_queue_depth` | No | `8` | Calls waiting for a concurrency slot before queue-full drops; at most `1024`. `0` disables queueing. |
+| `timeout_ms` | No | `30000` | Deadline for queue wait plus execution, retries included. `1..=300000`. |
+| `max_response_bytes` | No | `1048576` | Largest shadow response body read. Must be positive. |
+| `max_retries` | No | `0` | Extra attempts after the first shadow request. `0..=3`. |
+| `capture_response_body` | No | `false` | Whether a bounded excerpt of the shadow response text is captured. |
+| `max_capture_bytes` | No | `4096` | Excerpt length bound when capture is enabled. `1..=8192`. |
+| `forward_headers` | No | `[]` | Request header names allowed to reach the shadow backend. At most 16 unique names; credential headers are rejected. |
 
 ### `auto`
 
