@@ -47,6 +47,31 @@ struct TierCapacity {
     in_flight: Option<u64>,
     capacity: Option<u64>,
     updated_at_ms: Option<u64>,
+    latency_ms_p50: Option<f64>,
+    latency_ms_p90: Option<f64>,
+    ttft_ms_p50: Option<f64>,
+    failure_rate: Option<f64>,
+}
+
+impl TierCapacity {
+    fn metrics_are_well_formed(&self) -> bool {
+        let finite_nonnegative = |value: Option<f64>| {
+            value.is_none_or(|value| value.is_finite() && value >= 0.0)
+        };
+        if !finite_nonnegative(self.latency_ms_p50)
+            || !finite_nonnegative(self.latency_ms_p90)
+            || !finite_nonnegative(self.ttft_ms_p50)
+        {
+            return false;
+        }
+        if let (Some(p50), Some(p90)) = (self.latency_ms_p50, self.latency_ms_p90)
+            && p50 > p90
+        {
+            return false;
+        }
+        self.failure_rate
+            .is_none_or(|rate| rate.is_finite() && (0.0..=1.0).contains(&rate))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,7 +92,7 @@ impl CapacitySnapshot {
         let Some(entry) = self.tiers.get(tier) else {
             return false;
         };
-        if entry.healthy != Some(true) {
+        if entry.healthy != Some(true) || !entry.metrics_are_well_formed() {
             return false;
         }
         if let Some(updated_at_ms) = entry.updated_at_ms {
@@ -271,4 +296,27 @@ mod tests {
         );
         assert_eq!(allows_escalation(&snapshot, "capable"), Some(false));
     }
+    #[test]
+    fn invalid_latency_and_failure_metrics_are_rejected() {
+        let negative = request_with_snapshot(
+            r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"latency_ms_p50":-1}}}"#,
+        );
+        assert_eq!(allows_escalation(&negative, "capable"), Some(false));
+
+        let inverted = request_with_snapshot(
+            r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"latency_ms_p50":900,"latency_ms_p90":100}}}"#,
+        );
+        assert_eq!(allows_escalation(&inverted, "capable"), Some(false));
+
+        let bad_failure_rate = request_with_snapshot(
+            r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"failure_rate":1.5}}}"#,
+        );
+        assert_eq!(allows_escalation(&bad_failure_rate, "capable"), Some(false));
+
+        let valid = request_with_snapshot(
+            r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"latency_ms_p50":100,"latency_ms_p90":900,"ttft_ms_p50":50,"failure_rate":0.05}}}"#,
+        );
+        assert_eq!(allows_escalation(&valid, "capable"), Some(true));
+    }
+
 }
