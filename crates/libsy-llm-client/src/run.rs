@@ -28,7 +28,8 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use switchyard_libsy::{
     Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
-    RoutingOutcome, RuntimeModels, drive, prepend_system_prompt, stage_cascade_decision_id,
+    RoutingOutcome, RuntimeModels, drive, fall_through_session_key, prepend_system_prompt,
+    stage_cascade_decision_id,
 };
 use switchyard_protocol::{
     AggLlmResponse, LlmClientError, LlmResponse, LlmResponseChunk, LlmResponseStream, Message,
@@ -136,7 +137,7 @@ pub async fn run(
     }
     let mut response = result?;
     if algorithm.tracks_answers()
-        && let Some(session) = session_id(&outcome.request)
+        && let Some(session) = fall_through_session_key(&outcome.request)
     {
         response = report_answer(algorithm, session, response).await;
     }
@@ -149,11 +150,6 @@ pub async fn run(
             .insert("decision_id".to_string(), decision_id);
     }
     Ok((selected_model_id, response))
-}
-
-fn session_id(request: &Request) -> Option<String> {
-    let session = request.metadata.as_ref()?.session_id.as_deref()?;
-    (!session.is_empty()).then(|| session.to_string())
 }
 
 /// Reports the served answer to the algorithm; a stream reports it before its final chunk

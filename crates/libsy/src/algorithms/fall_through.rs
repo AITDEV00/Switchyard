@@ -109,7 +109,7 @@ impl FallThrough {
 
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
     pub(crate) async fn execute(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
-        let session = session_id(&request);
+        let session = session_key(&request);
         if session.is_some() {
             self.start_cleanup_task();
         }
@@ -235,7 +235,7 @@ impl FallThrough {
     /// Returns this request's retained state without holding the registry lock.
     fn session_state(&self, request: &Request) -> Option<Arc<AsyncMutex<State>>> {
         let states = self.session_states.as_ref()?;
-        let session_id = session_id(request)?;
+        let session_id = session_key(request)?;
         let mut states = states.lock();
         let now = Instant::now();
         let session = states.entry(session_id).or_insert_with(|| SessionState {
@@ -319,7 +319,8 @@ fn remove_inactive_sessions(states: &SessionStates, now: Instant, ttl: Duration)
     });
 }
 
-fn session_id(request: &Request) -> Option<String> {
+/// Returns the retained-state key for a request, scoped by trusted caller identity when present.
+pub fn session_key(request: &Request) -> Option<String> {
     let metadata = request.metadata.as_ref()?;
     let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
     match caller_scope(request) {
@@ -1037,6 +1038,56 @@ mod tests {
             (a_first.as_str(), a_second.as_str(), b_first.as_str()),
             ("weak", "strong", "weak")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_session_answer_observation_reaches_state() -> Result<()> {
+        struct AnswerAware;
+        #[async_trait]
+        impl Classifier for AnswerAware {
+            async fn score(
+                &self,
+                state: &mut State,
+                _request: &mut Request,
+                _driver: &Driver,
+            ) -> Result<(Classification, Option<Response>)> {
+                let target = if state.extra.get("answered") == Some(&crate::StateValue::Bool(true))
+                {
+                    "strong"
+                } else {
+                    "weak"
+                };
+                Ok((Classification::Scores(vec![score(target, 1.0)]), None))
+            }
+            fn tracks_answers(&self) -> bool {
+                true
+            }
+            fn observe_answer(&self, state: &mut State, answer: AnswerSummary) {
+                state.extra.insert(
+                    "answered".into(),
+                    crate::StateValue::Bool(answer.final_reply),
+                );
+            }
+        }
+        let router = Arc::new(FallThrough::new_with_state().with_classifier(Arc::new(AnswerAware)));
+        let mut scoped = request();
+        scoped.metadata.as_mut().unwrap().http_headers = Some(http::HeaderMap::from_iter([(
+            http::HeaderName::from_static(CALLER_SCOPE_HEADER),
+            http::HeaderValue::from_static("alice"),
+        )]));
+        let (before, _) = run_request(&router, scoped.clone(), echo()).await?;
+        router
+            .observe_answer(
+                "alice:session-1",
+                AnswerSummary {
+                    final_reply: true,
+                    ..AnswerSummary::default()
+                },
+            )
+            .await;
+        let (after, _) = run_request(&router, scoped, echo()).await?;
+        assert_eq!((before.as_str(), after.as_str()), ("weak", "strong"));
         Ok(())
     }
 
