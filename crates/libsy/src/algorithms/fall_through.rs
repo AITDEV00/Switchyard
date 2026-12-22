@@ -23,6 +23,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const CALLER_SCOPE_HEADER: &str = "x-switchyard-caller-scope";
+
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
@@ -41,6 +43,7 @@ struct SessionState {
 }
 
 type SessionStates = Mutex<HashMap<String, SessionState>>;
+type PendingFinalStates = Mutex<HashMap<String, (Arc<AsyncMutex<State>>, Instant)>>;
 
 /// Delete sessions that have been inactive this long. Catches sessions that did not terminate
 /// cleanly.
@@ -57,6 +60,7 @@ pub struct FallThrough {
     processors: Vec<Arc<dyn Processor>>,
     classifiers: Vec<Arc<dyn Classifier>>,
     session_states: Option<Arc<SessionStates>>,
+    pending_final_states: PendingFinalStates,
     cleanup_started: Once,
 }
 
@@ -68,6 +72,7 @@ impl FallThrough {
             processors: Vec::new(),
             classifiers: Vec::new(),
             session_states: None,
+            pending_final_states: Mutex::new(HashMap::new()),
             cleanup_started: Once::new(),
         }
     }
@@ -79,6 +84,7 @@ impl FallThrough {
             processors: Vec::new(),
             classifiers: Vec::new(),
             session_states: Some(Arc::new(Mutex::new(HashMap::new()))),
+            pending_final_states: Mutex::new(HashMap::new()),
             cleanup_started: Once::new(),
         }
     }
@@ -122,7 +128,7 @@ impl FallThrough {
             == Some(true);
         let result = self.execute_session(driver, request).await;
         if session_final && let Some(session) = session.as_deref() {
-            self.remove_session(session);
+            self.finalize_session(session);
         }
         result
     }
@@ -212,9 +218,25 @@ impl FallThrough {
     }
 
     /// Drops retained routing state once the host marks a session complete.
-    fn remove_session(&self, session: &str) {
-        if let Some(states) = &self.session_states {
-            states.lock().remove(session);
+    fn finalize_session(&self, session: &str) {
+        let removed = self
+            .session_states
+            .as_ref()
+            .and_then(|states| states.lock().remove(session))
+            .map(|state| state.state);
+        if let Some(state) = removed
+            && self.tracks_answers()
+        {
+            let mut pending = self.pending_final_states.lock();
+            if pending.len() >= 1024
+                && let Some(oldest) = pending
+                    .iter()
+                    .min_by_key(|(_, (_, accessed))| *accessed)
+                    .map(|(key, _)| key.clone())
+            {
+                pending.remove(&oldest);
+            }
+            pending.insert(session.to_string(), (state, Instant::now()));
         }
     }
 
@@ -306,13 +328,18 @@ fn remove_inactive_sessions(states: &SessionStates, now: Instant, ttl: Duration)
 }
 
 fn session_id(request: &Request) -> Option<String> {
-    request
-        .metadata
-        .as_ref()?
-        .session_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
+    let metadata = request.metadata.as_ref()?;
+    let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
+    match caller_scope(request) {
+        Some(scope) => Some(format!("{scope}:{session}")),
+        None => Some(session.to_string()),
+    }
+}
+
+fn caller_scope(request: &Request) -> Option<&str> {
+    let headers = request.metadata.as_ref()?.http_headers.as_ref()?;
+    let value = headers.get(CALLER_SCOPE_HEADER)?.to_str().ok()?.trim();
+    (!value.is_empty() && value.len() <= 128).then_some(value)
 }
 
 #[async_trait]
@@ -337,16 +364,30 @@ impl Algorithm for FallThrough {
         let Some(states) = &self.session_states else {
             return;
         };
-        let Some(state) = states
+        let normal = states
             .lock()
             .get(session_id)
-            .map(|session| Arc::clone(&session.state))
-        else {
+            .map(|session| Arc::clone(&session.state));
+        let (state, pending) = match normal {
+            Some(state) => (Some(state), false),
+            None => (
+                self.pending_final_states
+                    .lock()
+                    .get(session_id)
+                    .map(|(state, _)| Arc::clone(state)),
+                true,
+            ),
+        };
+        let Some(state) = state else {
             return;
         };
         let mut state = state.lock().await;
         for classifier in &self.classifiers {
             classifier.observe_answer(&mut state, answer);
+        }
+        drop(state);
+        if pending && answer.final_reply {
+            self.pending_final_states.lock().remove(session_id);
         }
     }
 }
@@ -934,5 +975,103 @@ mod tests {
         let states = states.lock();
         assert!(states.contains_key("session-1"));
         assert!(!states.contains_key("session-2"));
+    }
+
+    #[tokio::test]
+    async fn caller_scope_isolates_the_same_session_identifier() -> Result<()> {
+        struct TurnCounting;
+        #[async_trait]
+        impl Processor for TurnCounting {
+            async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
+                if let Event::Request { .. } = event {
+                    let next = match state.extra.get("count") {
+                        Some(crate::StateValue::Count(count)) => count + 1,
+                        _ => 1,
+                    };
+                    state
+                        .extra
+                        .insert("count".to_string(), crate::StateValue::Count(next));
+                }
+                Ok(())
+            }
+        }
+        struct Threshold;
+        #[async_trait]
+        impl Classifier for Threshold {
+            async fn score(
+                &self,
+                state: &mut State,
+                _request: &mut Request,
+                _driver: &Driver,
+            ) -> Result<(Classification, Option<Response>)> {
+                let target = if matches!(state.extra.get("count"), Some(crate::StateValue::Count(n)) if *n >= 2)
+                {
+                    "strong"
+                } else {
+                    "weak"
+                };
+                Ok((Classification::Scores(vec![score(target, 1.0)]), None))
+            }
+        }
+        let router = Arc::new(
+            FallThrough::new_with_state()
+                .with_processor(Arc::new(TurnCounting))
+                .with_classifier(Arc::new(Threshold)),
+        );
+        let scoped_request = |scope: &str| {
+            let mut request = request();
+            request.metadata.as_mut().unwrap().http_headers = Some(http::HeaderMap::from_iter([(
+                http::HeaderName::from_static(CALLER_SCOPE_HEADER),
+                http::HeaderValue::from_str(scope).unwrap(),
+            )]));
+            request
+        };
+        let (a_first, _) = run_request(&router, scoped_request("alice"), echo()).await?;
+        let (a_second, _) = run_request(&router, scoped_request("alice"), echo()).await?;
+        let (b_first, _) = run_request(&router, scoped_request("bob"), echo()).await?;
+        assert_eq!(
+            (a_first.as_str(), a_second.as_str(), b_first.as_str()),
+            ("weak", "strong", "weak")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn final_answer_observation_reaches_deferred_session_state() -> Result<()> {
+        struct AnswerAware;
+        #[async_trait]
+        impl Classifier for AnswerAware {
+            async fn score(
+                &self,
+                _state: &mut State,
+                _request: &mut Request,
+                _driver: &Driver,
+            ) -> Result<(Classification, Option<Response>)> {
+                Ok((Classification::Scores(vec![score("weak", 1.0)]), None))
+            }
+            fn tracks_answers(&self) -> bool {
+                true
+            }
+            fn observe_answer(&self, state: &mut State, answer: AnswerSummary) {
+                state.extra.insert(
+                    "answered".into(),
+                    crate::StateValue::Bool(answer.final_reply),
+                );
+            }
+        }
+        let router = Arc::new(FallThrough::new_with_state().with_classifier(Arc::new(AnswerAware)));
+        let mut final_request = request();
+        final_request.metadata.as_mut().unwrap().session_final = Some(true);
+        run_request(&router, final_request, echo()).await?;
+        assert_eq!(router.pending_final_states.lock().len(), 1);
+        router
+            .observe_answer("session-1", AnswerSummary { final_reply: false })
+            .await;
+        assert_eq!(router.pending_final_states.lock().len(), 1);
+        router
+            .observe_answer("session-1", AnswerSummary { final_reply: true })
+            .await;
+        assert!(router.pending_final_states.lock().is_empty());
+        Ok(())
     }
 }

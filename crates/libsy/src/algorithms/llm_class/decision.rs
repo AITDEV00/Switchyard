@@ -5,7 +5,6 @@
 //! probability, or take the category a decision service selects.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -30,9 +29,12 @@ const DEFAULT_TURN_WINDOW: usize = 10;
 /// Route capable when the `apply_cutoff_to` probability is above this.
 const DEFAULT_CUTOFF: f64 = 0.6;
 
-const MAX_CACHE_ENTRIES: usize = 1024;
+const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_CACHE_KEY_BYTES: usize = 64 * 1024;
+const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+const ABSTAIN_CHOICE_IDS: &[&str] = &["abstain", "insufficient_evidence"];
 
 /// Question ID for the routing choice.
 pub(super) const ROUTE: &str = "route";
@@ -150,7 +152,7 @@ impl DecisionJudgeConfig {
                 });
             }
         }
-        if !ids.contains(self.apply_cutoff_to.as_str()) {
+        if self.tiers.is_none() && !ids.contains(self.apply_cutoff_to.as_str()) {
             return Err(LibsyError::AlgorithmError {
                 message: format!(
                     "decision apply_cutoff_to must name a choice: {}",
@@ -158,12 +160,14 @@ impl DecisionJudgeConfig {
                 ),
             });
         }
-        if let Some(tiers) = &self.tiers
-            && tiers.keys().any(|id| !ids.contains(id.as_str()))
-        {
-            return Err(LibsyError::AlgorithmError {
-                message: "decision tier choices must all name a choice".into(),
-            });
+        if let Some(tiers) = &self.tiers {
+            for id in tiers.keys() {
+                if !ids.contains(id.as_str()) {
+                    return Err(LibsyError::AlgorithmError {
+                        message: "decision tier choices must all name a choice".into(),
+                    });
+                }
+            }
         }
         if self.judge_deadline_ms == Some(0) {
             return Err(LibsyError::AlgorithmError {
@@ -180,10 +184,25 @@ enum CachedDecision {
     Score(f64),
 }
 
+struct CacheEntry {
+    decision: CachedDecision,
+    created: Instant,
+    last_used: Instant,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct BreakerState {
+    cooldown_until: Option<Instant>,
+    consecutive_failures: u32,
+    probing: bool,
+}
+
 #[derive(Default)]
 struct DecisionRuntime {
-    cache: HashMap<u64, (CachedDecision, Instant)>,
-    cooldown_until: Option<Instant>,
+    cache: HashMap<String, CacheEntry>,
+    cache_bytes: usize,
+    breakers: HashMap<String, BreakerState>,
 }
 
 pub(super) struct DecisionClassifier {
@@ -223,57 +242,152 @@ impl DecisionClassifier {
         })
     }
 
-    fn cache_key(&self, request: &Request, judge: &ModelId) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        format!("{:?}", request.llm_request.messages).hash(&mut hasher);
-        format!("{:?}", self.question).hash(&mut hasher);
-        judge.as_str().hash(&mut hasher);
-        self.input.recent_turn_window.hash(&mut hasher);
-        format!(
-            "{:?}|{:?}|{}",
-            self.config.tiers, self.config.cutoff, self.config.apply_cutoff_to
-        )
-        .hash(&mut hasher);
-        hasher.finish()
+    fn cache_key(&self, request: &Request, judge: &ModelId) -> Option<String> {
+        let messages = serde_json::to_string(&request.llm_request.messages).ok()?;
+        let question = serde_json::to_string(&self.question).ok()?;
+        let tiers = self
+            .config
+            .tiers
+            .as_ref()
+            .map(|tiers| {
+                tiers
+                    .iter()
+                    .map(|(id, category)| format!("{id}={}", category.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let config = format!(
+            "{}|{:?}|{}|{tiers}|{:?}|{}|{:?}",
+            judge.as_str(),
+            self.input.recent_turn_window,
+            self.omit_inline_instructions,
+            self.config.cutoff,
+            self.config.apply_cutoff_to,
+            self.config.judge_deadline_ms,
+        );
+        let key = format!("{messages}\u{0}{question}\u{0}{config}");
+        (key.len() <= MAX_CACHE_KEY_BYTES).then_some(key)
     }
 
-    fn cache_get(&self, key: u64) -> Option<CachedDecision> {
+    fn cache_get(&self, key: &str) -> Option<CachedDecision> {
         let mut runtime = self.runtime.lock();
         let now = Instant::now();
-        if let Some((decision, created)) = runtime.cache.get(&key) {
-            if now.duration_since(*created) < CACHE_TTL {
-                return Some(decision.clone());
-            }
-            runtime.cache.remove(&key);
+        let expired = runtime
+            .cache
+            .get(key)
+            .is_some_and(|entry| now.duration_since(entry.created) >= CACHE_TTL);
+        if expired && let Some(entry) = runtime.cache.remove(key) {
+            runtime.cache_bytes = runtime.cache_bytes.saturating_sub(entry.bytes);
+        }
+        if let Some(entry) = runtime.cache.get_mut(key) {
+            entry.last_used = now;
+            return Some(entry.decision.clone());
         }
         None
     }
 
-    fn cache_put(&self, key: u64, decision: CachedDecision) {
+    fn cache_put(&self, key: String, decision: CachedDecision) {
+        let bytes = key.len();
+        if bytes > MAX_CACHE_KEY_BYTES {
+            return;
+        }
         let mut runtime = self.runtime.lock();
         let now = Instant::now();
-        runtime
+        let expired = runtime
             .cache
-            .retain(|_, (_, created)| now.duration_since(*created) < CACHE_TTL);
-        if runtime.cache.len() >= MAX_CACHE_ENTRIES && !runtime.cache.contains_key(&key) {
-            runtime.cache.clear();
+            .iter()
+            .filter(|(_, entry)| now.duration_since(entry.created) >= CACHE_TTL)
+            .map(|(candidate, _)| candidate.clone())
+            .collect::<Vec<_>>();
+        for candidate in expired {
+            if let Some(entry) = runtime.cache.remove(&candidate) {
+                runtime.cache_bytes = runtime.cache_bytes.saturating_sub(entry.bytes);
+            }
         }
-        runtime.cache.insert(key, (decision, now));
+        if let Some(replaced) = runtime.cache.remove(&key) {
+            runtime.cache_bytes = runtime.cache_bytes.saturating_sub(replaced.bytes);
+        }
+        runtime.cache.insert(
+            key,
+            CacheEntry {
+                decision,
+                created: now,
+                last_used: now,
+                bytes,
+            },
+        );
+        runtime.cache_bytes = runtime.cache_bytes.saturating_add(bytes);
+        while runtime.cache.len() > MAX_CACHE_ENTRIES || runtime.cache_bytes > MAX_CACHE_BYTES {
+            let Some(oldest) = runtime
+                .cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(candidate, _)| candidate.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = runtime.cache.remove(&oldest) {
+                runtime.cache_bytes = runtime.cache_bytes.saturating_sub(entry.bytes);
+            }
+        }
     }
 
-    fn in_cooldown(&self) -> bool {
-        self.runtime
-            .lock()
-            .cooldown_until
-            .is_some_and(|until| Instant::now() < until)
+    fn breaker_key(request: &Request) -> Option<&str> {
+        request
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.session_id.as_deref())
+            .filter(|session| !session.is_empty())
     }
 
-    fn note_failure(&self) {
-        self.runtime.lock().cooldown_until = Some(Instant::now() + FAILURE_COOLDOWN);
+    fn breaker_allows(&self, key: Option<&str>) -> bool {
+        let Some(key) = key else {
+            return true;
+        };
+        let mut runtime = self.runtime.lock();
+        let breaker = runtime.breakers.entry(key.to_string()).or_default();
+        let now = Instant::now();
+        match breaker.cooldown_until {
+            None => true,
+            Some(until) if now < until => false,
+            Some(_) => {
+                if breaker.probing {
+                    false
+                } else {
+                    breaker.probing = true;
+                    true
+                }
+            }
+        }
     }
 
-    fn note_success(&self) {
-        self.runtime.lock().cooldown_until = None;
+    fn note_failure(&self, key: Option<&str>) {
+        let Some(key) = key else {
+            return;
+        };
+        let mut runtime = self.runtime.lock();
+        if runtime.breakers.len() >= MAX_CACHE_ENTRIES
+            && !runtime.breakers.contains_key(key)
+            && let Some(oldest) = runtime.breakers.keys().next().cloned()
+        {
+            runtime.breakers.remove(&oldest);
+        }
+        let breaker = runtime.breakers.entry(key.to_string()).or_default();
+        breaker.consecutive_failures = breaker.consecutive_failures.saturating_add(1);
+        breaker.cooldown_until = Some(Instant::now() + FAILURE_COOLDOWN);
+        breaker.probing = false;
+    }
+
+    fn note_success(&self, key: Option<&str>) {
+        let Some(key) = key else {
+            return;
+        };
+        if let Some(breaker) = self.runtime.lock().breakers.get_mut(key) {
+            breaker.cooldown_until = None;
+            breaker.consecutive_failures = 0;
+            breaker.probing = false;
+        }
     }
 
     async fn bounded<T>(
@@ -328,8 +442,8 @@ impl DecisionClassifier {
             .get(ROUTE)
             .ok_or_else(|| LibsyError::invalid_decision(judge.clone(), "missing route answer"))?;
         let DecisionValue::Choice {
+            selected,
             probabilities: Some(probabilities),
-            ..
         } = &answer.value
         else {
             return Err(LibsyError::invalid_decision(
@@ -337,8 +451,7 @@ impl DecisionClassifier {
                 "expected a choice with probabilities",
             ));
         };
-        // The selected option can differ from the cutoff event, so only the
-        // configured option's probability is used.
+        self.validated_choice(selected, Some(probabilities), judge)?;
         let score_option = &self.config.apply_cutoff_to;
         let score = probabilities
             .get(score_option)
@@ -349,7 +462,7 @@ impl DecisionClassifier {
                     format!("missing probability for {score_option}"),
                 )
             })?;
-        if !(0.0..=1.0).contains(&score) {
+        if !(0.0..=1.0).contains(&score) || !score.is_finite() {
             return Err(LibsyError::invalid_decision(
                 judge.clone(),
                 "decision probability must be between 0 and 1",
@@ -358,30 +471,101 @@ impl DecisionClassifier {
         Ok(score)
     }
 
+    fn validated_choice(
+        &self,
+        selected: &str,
+        probabilities: Option<&BTreeMap<String, switchyard_protocol::Probability>>,
+        judge: &ModelId,
+    ) -> Result<()> {
+        if let Some(probabilities) = probabilities {
+            if probabilities.is_empty() {
+                return Err(LibsyError::invalid_decision(
+                    judge.clone(),
+                    "decision probabilities must not be empty",
+                ));
+            }
+            let mut total = 0.0f64;
+            let mut best: Option<(&str, f64)> = None;
+            for (id, probability) in probabilities {
+                let value = probability.0;
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    return Err(LibsyError::invalid_decision(
+                        judge.clone(),
+                        format!("decision probability for {id} must be finite and between 0 and 1"),
+                    ));
+                }
+                total += value;
+                if best.is_none_or(|(_, best_value)| value > best_value) {
+                    best = Some((id.as_str(), value));
+                }
+            }
+            if (total - 1.0).abs() > 0.05 {
+                return Err(LibsyError::invalid_decision(
+                    judge.clone(),
+                    "decision probabilities must sum to one",
+                ));
+            }
+            let selected_value = probabilities.get(selected).ok_or_else(|| {
+                LibsyError::invalid_decision(
+                    judge.clone(),
+                    format!("decision selected choice has no probability: {selected}"),
+                )
+            })?;
+            if let Some((best_id, best_value)) = best
+                && best_id != selected
+                && best_value > selected_value.0 + 0.05
+            {
+                return Err(LibsyError::invalid_decision(
+                    judge.clone(),
+                    "decision selection disagrees with its probability distribution",
+                ));
+            }
+        }
+        if let Some(tiers) = &self.config.tiers
+            && !tiers.contains_key(selected)
+            && !ABSTAIN_CHOICE_IDS.contains(&selected)
+        {
+            return Err(LibsyError::invalid_decision(
+                judge.clone(),
+                format!("decision choice is not a tier: {selected}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// The category of the choice the decision service selected, for the tiered
-    /// mode. Errors when the answer carries no selection or names a choice the
-    /// tier map does not know, so the caller's `fail_open` decides the posture.
+    /// mode. Returns `None` on an explicit abstention. Errors when the answer
+    /// carries no selection or names an unknown choice.
     async fn try_select_tier(
         &self,
         decision: DecisionRequest,
         driver: &Driver,
         judge: &ModelId,
-    ) -> Result<Category> {
+    ) -> Result<Option<Category>> {
         let response = driver.call_decision(decision, judge.clone()).await?;
         let answer = response
             .answers
             .get(ROUTE)
             .ok_or_else(|| LibsyError::invalid_decision(judge.clone(), "missing route answer"))?;
-        let DecisionValue::Choice { selected, .. } = &answer.value else {
+        let DecisionValue::Choice {
+            selected,
+            probabilities,
+        } = &answer.value
+        else {
             return Err(LibsyError::invalid_decision(
                 judge.clone(),
                 "expected a route choice",
             ));
         };
+        self.validated_choice(selected, probabilities.as_ref(), judge)?;
+        if ABSTAIN_CHOICE_IDS.contains(&selected.as_str()) {
+            return Ok(None);
+        }
         self.config
             .tiers
             .as_ref()
             .and_then(|tiers| tiers.get(selected.as_str()).cloned())
+            .map(Some)
             .ok_or_else(|| {
                 LibsyError::invalid_decision(
                     judge.clone(),
@@ -406,22 +590,10 @@ impl Classifier for DecisionClassifier {
         }
         let decision = route_request(&messages, &self.question)?;
         let cache_key = self.cache_key(request, judge);
-        if self.in_cooldown() {
-            if self.fail_open {
-                return Ok(unavailable(
-                    driver,
-                    judge,
-                    "decision judge cooling down after a recent failure".into(),
-                    "cooldown",
-                ));
-            }
-            return Err(LibsyError::client_call(
-                judge.clone(),
-                LlmClientError::General("decision judge cooling down".into()),
-            ));
-        }
+        let breaker_key = Self::breaker_key(request);
+        let cached = cache_key.as_deref().and_then(|key| self.cache_get(key));
         if self.config.tiers.is_some() {
-            if let Some(CachedDecision::Tier(category)) = self.cache_get(cache_key) {
+            if let Some(CachedDecision::Tier(category)) = cached {
                 let category = capacity::clamp_category(request, driver, category);
                 let evidence = json!({
                     "source": "decision_cache",
@@ -429,16 +601,37 @@ impl Classifier for DecisionClassifier {
                 });
                 return self.category_response(driver, category, evidence);
             }
+            if !self.breaker_allows(breaker_key) {
+                if self.fail_open {
+                    return Ok(unavailable(
+                        driver,
+                        judge,
+                        "decision judge cooling down after a recent failure".into(),
+                        "cooldown",
+                    ));
+                }
+                return Err(LibsyError::client_call(
+                    judge.clone(),
+                    LlmClientError::General("decision judge cooling down".into()),
+                ));
+            }
             let category = match self
                 .bounded(judge, self.try_select_tier(decision, driver, judge))
                 .await
             {
-                Ok(category) => {
-                    self.note_success();
+                Ok(Some(category)) => {
+                    self.note_success(breaker_key);
                     category
                 }
+                Ok(None) => {
+                    self.note_success(breaker_key);
+                    let evidence = json!({"source": "decision_abstain"});
+                    driver.record_judgment(None, Some(evidence.clone()));
+                    driver.set_evidence_if_empty(evidence);
+                    return Ok((Classification::Ambiguous(vec![]), None));
+                }
                 Err(error) if self.fail_open => {
-                    self.note_failure();
+                    self.note_failure(breaker_key);
                     return Ok(unavailable(
                         driver,
                         judge,
@@ -447,11 +640,13 @@ impl Classifier for DecisionClassifier {
                     ));
                 }
                 Err(error) => {
-                    self.note_failure();
+                    self.note_failure(breaker_key);
                     return Err(error);
                 }
             };
-            self.cache_put(cache_key, CachedDecision::Tier(category.clone()));
+            if let Some(key) = cache_key {
+                self.cache_put(key, CachedDecision::Tier(category.clone()));
+            }
             let category = capacity::clamp_category(request, driver, category);
             let evidence = json!({
                 "source": "decision_classifier",
@@ -459,7 +654,7 @@ impl Classifier for DecisionClassifier {
             });
             return self.category_response(driver, category, evidence);
         }
-        if let Some(CachedDecision::Score(score)) = self.cache_get(cache_key) {
+        if let Some(CachedDecision::Score(score)) = cached {
             let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);
             let raw_category = if score > cutoff {
                 Category::Capable
@@ -483,16 +678,30 @@ impl Classifier for DecisionClassifier {
             driver.set_evidence(evidence);
             return Ok((Classification::Scores(vec![selected]), None));
         }
+        if !self.breaker_allows(breaker_key) {
+            if self.fail_open {
+                return Ok(unavailable(
+                    driver,
+                    judge,
+                    "decision judge cooling down after a recent failure".into(),
+                    "cooldown",
+                ));
+            }
+            return Err(LibsyError::client_call(
+                judge.clone(),
+                LlmClientError::General("decision judge cooling down".into()),
+            ));
+        }
         let score = match self
             .bounded(judge, self.try_score(decision, driver, judge))
             .await
         {
             Ok(score) => {
-                self.note_success();
+                self.note_success(breaker_key);
                 score
             }
             Err(error) if self.fail_open => {
-                self.note_failure();
+                self.note_failure(breaker_key);
                 return Ok(unavailable(
                     driver,
                     judge,
@@ -501,11 +710,13 @@ impl Classifier for DecisionClassifier {
                 ));
             }
             Err(error) => {
-                self.note_failure();
+                self.note_failure(breaker_key);
                 return Err(error);
             }
         };
-        self.cache_put(cache_key, CachedDecision::Score(score));
+        if let Some(key) = cache_key {
+            self.cache_put(key, CachedDecision::Score(score));
+        }
         let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);
         let raw_category = if score > cutoff {
             Category::Capable

@@ -10,12 +10,31 @@ use switchyard_protocol::{Category, Request};
 use crate::core::algorithm::Driver;
 
 pub(crate) const TIER_CAPACITY_HEADER: &str = "x-switchyard-tier-capacity";
-const MAX_ESCALATION_RHO: f64 = 0.80;
-const MIN_ESCALATION_HEADROOM: f64 = 0.10;
-const MAX_SNAPSHOT_AGE_MS: u64 = 60_000;
+const MAX_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+const MAX_FUTURE_SKEW_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CapacityPolicy {
+    pub max_escalation_rho: f64,
+    pub min_escalation_headroom: f64,
+    pub max_snapshot_age_ms: u64,
+    pub max_snapshot_bytes: usize,
+}
+
+impl Default for CapacityPolicy {
+    fn default() -> Self {
+        Self {
+            max_escalation_rho: 0.80,
+            min_escalation_headroom: 0.10,
+            max_snapshot_age_ms: 60_000,
+            max_snapshot_bytes: 16 * 1024,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct CapacitySnapshot {
+    schema_version: Option<u32>,
     #[serde(default)]
     tiers: BTreeMap<String, TierCapacity>,
 }
@@ -25,53 +44,119 @@ struct TierCapacity {
     healthy: Option<bool>,
     rho: Option<f64>,
     headroom: Option<f64>,
+    in_flight: Option<u64>,
+    capacity: Option<u64>,
     updated_at_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug)]
+enum SnapshotState {
+    Missing,
+    Invalid,
+    Present(CapacitySnapshot),
+}
+
 impl CapacitySnapshot {
-    fn allows_escalation(&self, tier: &str) -> bool {
+    fn allows_escalation(&self, tier: &str, policy: CapacityPolicy) -> bool {
+        if self
+            .schema_version
+            .is_some_and(|version| version > MAX_SNAPSHOT_SCHEMA_VERSION)
+        {
+            return false;
+        }
         let Some(entry) = self.tiers.get(tier) else {
             return false;
         };
-        if entry.healthy == Some(false) {
+        if entry.healthy != Some(true) {
             return false;
         }
         if let Some(updated_at_ms) = entry.updated_at_ms {
             let now = now_ms();
-            if updated_at_ms > now || now.saturating_sub(updated_at_ms) > MAX_SNAPSHOT_AGE_MS {
+            if updated_at_ms > now.saturating_add(MAX_FUTURE_SKEW_MS)
+                || now.saturating_sub(updated_at_ms) > policy.max_snapshot_age_ms
+            {
                 return false;
             }
         }
-        entry.rho.unwrap_or(1.0) <= MAX_ESCALATION_RHO
-            && entry.headroom.unwrap_or(0.0) >= MIN_ESCALATION_HEADROOM
+        let Some(rho) = entry
+            .rho
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+        else {
+            return false;
+        };
+        let Some(headroom) = entry
+            .headroom
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+        else {
+            return false;
+        };
+        if let (Some(in_flight), Some(capacity)) = (entry.in_flight, entry.capacity)
+            && capacity > 0
+        {
+            let derived = in_flight as f64 / capacity as f64;
+            if !derived.is_finite() || (derived - rho).abs() > 0.05 {
+                return false;
+            }
+        }
+        rho <= policy.max_escalation_rho && headroom >= policy.min_escalation_headroom
     }
 }
 
-pub(crate) fn snapshot(request: &Request) -> Option<CapacitySnapshot> {
-    let headers = request.metadata.as_ref()?.http_headers.as_ref()?;
-    let raw = headers.get(TIER_CAPACITY_HEADER)?.to_str().ok()?;
-    Some(serde_json::from_str(raw).unwrap_or_default())
+fn read_snapshot(request: &Request, policy: CapacityPolicy) -> SnapshotState {
+    let Some(headers) = request
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.http_headers.as_ref())
+    else {
+        return SnapshotState::Missing;
+    };
+    let Some(value) = headers.get(TIER_CAPACITY_HEADER) else {
+        return SnapshotState::Missing;
+    };
+    let Ok(raw) = value.to_str() else {
+        return SnapshotState::Invalid;
+    };
+    if raw.len() > policy.max_snapshot_bytes {
+        return SnapshotState::Invalid;
+    }
+    match serde_json::from_str::<CapacitySnapshot>(raw) {
+        Ok(snapshot) => SnapshotState::Present(snapshot),
+        Err(_) => SnapshotState::Invalid,
+    }
 }
 
 pub(crate) fn allows_escalation(request: &Request, tier: &str) -> Option<bool> {
-    snapshot(request).map(|snapshot| snapshot.allows_escalation(tier))
+    let policy = CapacityPolicy::default();
+    match read_snapshot(request, policy) {
+        SnapshotState::Missing => None,
+        SnapshotState::Invalid => Some(false),
+        SnapshotState::Present(snapshot) => Some(snapshot.allows_escalation(tier, policy)),
+    }
 }
 
 pub(crate) fn clamp_category(request: &Request, driver: &Driver, chosen: Category) -> Category {
     if chosen == Category::Efficient {
         return chosen;
     }
-    let Some(snapshot) = snapshot(request) else {
-        return chosen;
+    let policy = CapacityPolicy::default();
+    let snapshot = match read_snapshot(request, policy) {
+        SnapshotState::Missing => return chosen,
+        SnapshotState::Invalid => None,
+        SnapshotState::Present(snapshot) => Some(snapshot),
     };
-    if snapshot.allows_escalation(chosen.as_str()) {
+    let allowed = |tier: &str| {
+        snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.allows_escalation(tier, policy))
+    };
+    if allowed(chosen.as_str()) {
         return chosen;
     }
     for candidate in [Category::Capable, Category::Efficient] {
         if candidate == chosen || driver.models_for(&candidate).is_empty() {
             continue;
         }
-        if candidate == Category::Efficient || snapshot.allows_escalation(candidate.as_str()) {
+        if candidate == Category::Efficient || allowed(candidate.as_str()) {
             return candidate;
         }
     }
@@ -107,7 +192,6 @@ mod tests {
 
     #[test]
     fn missing_header_disables_the_gate() {
-        assert!(snapshot(&Request::default()).is_none());
         assert_eq!(allows_escalation(&Request::default(), "capable"), None);
     }
 
@@ -137,5 +221,54 @@ mod tests {
     fn malformed_snapshot_is_conservative() {
         let malformed = request_with_snapshot("not-json");
         assert_eq!(allows_escalation(&malformed, "capable"), Some(false));
+    }
+
+    #[test]
+    fn missing_health_or_finite_values_are_not_optimistic() {
+        let unknown = request_with_snapshot(r#"{"tiers":{"capable":{"rho":0.1,"headroom":0.9}}}"#);
+        assert_eq!(allows_escalation(&unknown, "capable"), Some(false));
+
+        let non_finite = request_with_snapshot(
+            r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"updated_at_ms":1e400}}}"#,
+        );
+        assert_eq!(allows_escalation(&non_finite, "capable"), Some(false));
+    }
+
+    #[test]
+    fn incompatible_schema_and_future_snapshots_are_rejected() {
+        let v2 = request_with_snapshot(
+            r#"{"schema_version":2,"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9}}}"#,
+        );
+        assert_eq!(allows_escalation(&v2, "capable"), Some(false));
+
+        let future = request_with_snapshot(
+            r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"updated_at_ms":9999999999999}}}"#,
+        );
+        assert_eq!(allows_escalation(&future, "capable"), Some(false));
+    }
+
+    #[test]
+    fn oversized_snapshot_is_rejected() {
+        let padding = "x".repeat(20_000);
+        let oversized = request_with_snapshot(&format!(
+            r#"{{"source":"{padding}","tiers":{{"capable":{{"healthy":true,"rho":0.1,"headroom":0.9}}}}}}"#
+        ));
+        assert_eq!(allows_escalation(&oversized, "capable"), Some(false));
+    }
+
+    #[test]
+    fn inconsistent_in_flight_and_rho_are_rejected() {
+        let inconsistent = request_with_snapshot(
+            r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"in_flight":8,"capacity":8}}}"#,
+        );
+        assert_eq!(allows_escalation(&inconsistent, "capable"), Some(false));
+    }
+
+    #[test]
+    fn degraded_and_source_fields_do_not_hide_explicit_saturation() {
+        let snapshot = request_with_snapshot(
+            r#"{"schema_version":1,"source":"router_only","degraded":"cooldown_unavailable","tiers":{"capable":{"healthy":false,"rho":0.1,"headroom":0.9}}}"#,
+        );
+        assert_eq!(allows_escalation(&snapshot, "capable"), Some(false));
     }
 }

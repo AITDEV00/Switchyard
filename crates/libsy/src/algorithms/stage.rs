@@ -189,6 +189,9 @@ pub struct StageRouterConfig {
     /// tier-selecting classifier. Unset leaves the cascade unconstrained.
     /// Ignored by the two-tier stage router.
     pub tier_capabilities: crate::TierCapabilities,
+    /// Optional generic N-tier cascade plan. When set, `StageCascade` builds the
+    /// route-plan engine instead of the legacy three-tier composition.
+    pub route_plan: Option<crate::algorithms::stage_cascade::plan::StageCascadePlan>,
 }
 
 impl StageRouterConfig {
@@ -209,6 +212,7 @@ impl StageRouterConfig {
             efficient_system_prompt: None,
             llm_fallback: None,
             tier_capabilities: crate::TierCapabilities::default(),
+            route_plan: None,
         }
     }
 }

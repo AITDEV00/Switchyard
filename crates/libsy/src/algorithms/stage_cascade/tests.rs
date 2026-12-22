@@ -17,6 +17,7 @@ use crate::algorithms::llm_class::{
     CapabilityJudgeConfig, DecisionJudgeConfig, TaskClassifierConfig,
 };
 use crate::algorithms::stage::StageRouterConfig;
+use crate::algorithms::stage_cascade::plan::{StageCascadePlan, StageTierPlan};
 use crate::algorithms::util::affinity::ClassifyTrigger;
 use crate::algorithms::util::stage::PickerMode;
 use crate::core::algorithm::{Algorithm, Call, RuntimeModels};
@@ -875,4 +876,194 @@ async fn saturated_capable_tier_still_serves_a_hard_signal_override() {
     );
     let selected = answer_target(cascade(), request, &recorder).await;
     assert_eq!(selected, CAPABLE);
+}
+
+#[tokio::test]
+async fn cached_verdict_survives_an_open_judge_breaker() {
+    let algorithm = cascade();
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let mut cached_request = session_request("debug this concurrent scheduler bug");
+    cached_request.metadata = None;
+    let first = answer_target(algorithm.clone(), cached_request.clone(), &recorder).await;
+    assert_eq!(first, CAPABLE);
+    assert_eq!(recorder.decision_calls.lock().len(), 1);
+
+    recorder.fail_decisions();
+    let mut other = session_request("debug the parser race condition");
+    other.metadata = None;
+    let _ = answer_target(algorithm.clone(), other, &recorder).await;
+    assert_eq!(
+        recorder.decision_calls.lock().len(),
+        2,
+        "a fresh decision failed and opened the breaker"
+    );
+
+    let cached = answer_target(algorithm, cached_request, &recorder).await;
+    assert_eq!(cached, CAPABLE);
+    assert_eq!(
+        recorder.decision_calls.lock().len(),
+        2,
+        "a cached verdict must be served before the breaker rejects a call"
+    );
+}
+
+#[tokio::test]
+async fn explicit_judge_abstention_falls_open_without_caching_a_choice() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select("abstain");
+    let request = session_request("debug this concurrent scheduler bug");
+    let selected = answer_target(cascade(), request, &recorder).await;
+    assert_eq!(selected, EFFICIENT);
+    assert_eq!(recorder.decision_calls.lock().len(), 1);
+    assert_eq!(
+        recorder.model_calls.lock().as_slice(),
+        [EFFICIENT.to_string()]
+    );
+}
+fn named(name: &str) -> Category {
+    Category::Named(std::sync::Arc::from(name))
+}
+
+fn generic_tiers() -> Vec<StageTierPlan> {
+    vec![
+        StageTierPlan {
+            id: "fast".into(),
+            category: named("fast"),
+            rank: 0,
+            description: "fast tier".into(),
+            supports_images: Some(true),
+            judge_only: false,
+            allow_hard_forced_judge_only: false,
+        },
+        StageTierPlan {
+            id: "balanced".into(),
+            category: named("balanced"),
+            rank: 10,
+            description: "balanced tier".into(),
+            supports_images: Some(true),
+            judge_only: false,
+            allow_hard_forced_judge_only: false,
+        },
+        StageTierPlan {
+            id: "deep".into(),
+            category: named("deep"),
+            rank: 20,
+            description: "deep tier".into(),
+            supports_images: Some(false),
+            judge_only: false,
+            allow_hard_forced_judge_only: false,
+        },
+        StageTierPlan {
+            id: "math".into(),
+            category: named("math"),
+            rank: 30,
+            description: "math tier".into(),
+            supports_images: Some(true),
+            judge_only: false,
+            allow_hard_forced_judge_only: false,
+        },
+    ]
+}
+
+fn generic_cascade() -> Arc<dyn Algorithm> {
+    let plan = StageCascadePlan::new(generic_tiers(), Some("fast")).expect("valid plan");
+    let judge = DecisionJudgeConfig {
+        choices: generic_tiers()
+            .into_iter()
+            .map(|tier| DecisionChoice {
+                id: tier.id,
+                description: tier.description,
+            })
+            .collect(),
+        tiers: Some(
+            generic_tiers()
+                .into_iter()
+                .map(|tier| (tier.id, tier.category))
+                .collect(),
+        ),
+        instructions: Some("pick a tier".into()),
+        ..Default::default()
+    };
+    let config = StageRouterConfig {
+        route_plan: Some(plan),
+        llm_fallback: Some(LlmFallback {
+            target: Some(target(JUDGE)),
+            config: TaskClassifierConfig {
+                judge: CapabilityJudgeConfig::Decision(judge),
+                fail_open: true,
+                classify_trigger: ClassifyTrigger::EveryRequest,
+                message_hash_fallback: false,
+                recent_turn_window: None,
+            },
+        }),
+        ..StageRouterConfig::new(PickerMode::EfficientFirst, 0.5)
+    };
+    Arc::new(StageCascade::new(config).expect("valid generic cascade"))
+}
+
+fn generic_runtime_models() -> HashMap<Category, Vec<ModelId>> {
+    [
+        (Category::Judge, vec![target(JUDGE)]),
+        (named("fast"), vec![ModelId::new("fast")]),
+        (named("balanced"), vec![ModelId::new("balanced")]),
+        (named("deep"), vec![ModelId::new("deep")]),
+        (named("math"), vec![ModelId::new("math")]),
+        (
+            Category::Any,
+            vec![
+                ModelId::new("fast"),
+                ModelId::new("balanced"),
+                ModelId::new("deep"),
+                ModelId::new("math"),
+            ],
+        ),
+    ]
+    .into()
+}
+
+#[tokio::test]
+async fn generic_n_tier_cascade_routes_by_plan_without_code_changes() -> Result<()> {
+    let algorithm = generic_cascade();
+    let recorder = Arc::new(Recorder::default());
+    let models = Arc::new(RuntimeModels::new(generic_runtime_models()));
+    let request = session_request("summarize the meeting notes");
+    let outcome = crate::drive(algorithm, request, models, recorder.serve()).await?;
+    assert_eq!(outcome.selected_model_id()?.as_str(), "fast");
+    assert!(recorder.decision_calls.lock().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn generic_n_tier_cascade_judge_can_select_a_specialist_tier() -> Result<()> {
+    let algorithm = generic_cascade();
+    let recorder = Arc::new(Recorder::default());
+    recorder.select("math");
+    let models = Arc::new(RuntimeModels::new(generic_runtime_models()));
+    let request = session_request("prove this theorem with interacting constraints");
+    let outcome = crate::drive(algorithm, request, models, recorder.serve()).await?;
+    assert_eq!(outcome.selected_model_id()?.as_str(), "math");
+    assert_eq!(recorder.decision_calls.lock().as_slice(), ["math"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn generic_n_tier_cascade_excludes_an_image_incapable_tier() -> Result<()> {
+    let algorithm = generic_cascade();
+    let recorder = Arc::new(Recorder::default());
+    let models = Arc::new(RuntimeModels::new(generic_runtime_models()));
+    let mut request = session_request("describe this image");
+    request.llm_request.messages.push(Message::new(
+        Role::User,
+        vec![ContentBlock::Image {
+            source: switchyard_protocol::ImageSource::Url {
+                url: "https://example.test/image.png".into(),
+                detail: None,
+            },
+        }],
+    ));
+    let outcome = crate::drive(algorithm, request, models, recorder.serve()).await?;
+    assert_eq!(outcome.selected_model_id()?.as_str(), "fast");
+    assert!(recorder.decision_calls.lock().is_empty());
+    Ok(())
 }

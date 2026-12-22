@@ -441,19 +441,29 @@ impl DeploymentConfig {
             .map(|(name, target)| (name.clone(), target.supports_images))
             .collect::<BTreeMap<_, _>>();
         for route in self.routes.values_mut() {
-            if let AlgorithmSpec::StageCascade {
-                capable_target,
-                efficient_target,
-                reasoner_target,
-                tier_capabilities,
-                ..
-            } = &mut route.algorithm
-            {
-                *tier_capabilities = libsy::TierCapabilities {
-                    capable_vision: declarations.get(capable_target).copied().flatten(),
-                    efficient_vision: declarations.get(efficient_target).copied().flatten(),
-                    reasoner_vision: declarations.get(reasoner_target).copied().flatten(),
-                };
+            match &mut route.algorithm {
+                AlgorithmSpec::StageCascade {
+                    capable_target,
+                    efficient_target,
+                    reasoner_target,
+                    tier_capabilities,
+                    ..
+                } => {
+                    *tier_capabilities = libsy::TierCapabilities {
+                        capable_vision: declarations.get(capable_target).copied().flatten(),
+                        efficient_vision: declarations.get(efficient_target).copied().flatten(),
+                        reasoner_vision: declarations.get(reasoner_target).copied().flatten(),
+                    };
+                }
+                AlgorithmSpec::StageCascadeTiers { tiers, .. } => {
+                    for tier in tiers {
+                        if tier.supports_images.is_none() {
+                            tier.supports_images =
+                                declarations.get(&tier.target).copied().flatten();
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -4585,5 +4595,100 @@ description = "not a tier""#,
             crate::AlgorithmFactory::from_toml(STAGE_CASCADE_CONFIG).expect("cascade parses");
         let built = factory.build().expect("cascade builds");
         assert_eq!(built.len(), 1);
+    }
+    const STAGE_CASCADE_TIERS_CONFIG: &str = r#"
+schema_version = 1
+
+[llm_clients.answers]
+format = "openai_chat"
+base_url = "https://example.test/v1"
+
+[decision_clients.decisions]
+format = "system_one"
+endpoint = "https://example.test/v1/systemone"
+api_key_env = "PATH"
+timeout_ms = 2000
+
+[targets.fast]
+id = "upstream/fast"
+llm_client = "answers"
+
+[targets.balanced]
+id = "upstream/balanced"
+llm_client = "answers"
+
+[targets.deep]
+id = "upstream/deep"
+llm_client = "answers"
+
+[targets.math]
+id = "upstream/math"
+llm_client = "answers"
+supports_images = false
+
+[decision_targets.clever]
+id = "upstream/clever"
+decision_client = "decisions"
+
+[routes.auto]
+id = "adeo/auto"
+type = "stage_cascade_tiers"
+picker = "efficient_first"
+confidence_threshold = 0.5
+default_tier = "fast"
+
+[[routes.auto.tiers]]
+id = "fast"
+target = "fast"
+
+[[routes.auto.tiers]]
+id = "balanced"
+target = "balanced"
+
+[[routes.auto.tiers]]
+id = "deep"
+target = "deep"
+supports_images = false
+
+[[routes.auto.tiers]]
+id = "math"
+target = "math"
+
+[routes.auto.classifier]
+target = "clever"
+fail_open = true
+
+[routes.auto.classifier.decision]
+instructions = "pick a tier"
+"#;
+
+    #[test]
+    fn stage_cascade_tiers_builds_arbitrary_tiers_from_config() -> RunnerResult<()> {
+        let state = runner_from_toml(STAGE_CASCADE_TIERS_CONFIG)?;
+        let route = state
+            .route("adeo/auto")
+            .expect("generic cascade route exists");
+        let models = route.models();
+        assert_eq!(
+            models.models_for(&"fast".parse::<Category>().unwrap()),
+            [ModelId::from("fast")]
+        );
+        assert_eq!(
+            models.models_for(&"balanced".parse::<Category>().unwrap()),
+            [ModelId::from("balanced")]
+        );
+        assert_eq!(
+            models.models_for(&"deep".parse::<Category>().unwrap()),
+            [ModelId::from("deep")]
+        );
+        assert_eq!(
+            models.models_for(&"math".parse::<Category>().unwrap()),
+            [ModelId::from("math")]
+        );
+        assert_eq!(
+            models.models_for(&Category::Judge),
+            [ModelId::from("upstream/clever")]
+        );
+        Ok(())
     }
 }

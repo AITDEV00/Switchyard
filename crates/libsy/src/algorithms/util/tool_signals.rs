@@ -11,6 +11,7 @@
 //! All logic is pure and deterministic — no I/O, no shared state.
 
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -1453,11 +1454,58 @@ struct TrajectorySignals {
 }
 
 struct TrajectoryStep {
+    round: usize,
     signature: String,
     result: String,
-    is_error: bool,
+    hard_error: bool,
+    mutated: bool,
     mutated_path: Option<String>,
     verification: bool,
+    verification_outcome: Option<bool>,
+}
+
+struct PendingTrajectoryCall {
+    round: usize,
+    signature: String,
+    mutated: bool,
+    mutated_path: Option<String>,
+    command: Option<String>,
+}
+
+fn trajectory_call(
+    round: usize,
+    call: &switchyard_protocol::ToolCall,
+    semantics: &ToolSemantics,
+) -> PendingTrajectoryCall {
+    let decoded = call
+        .arguments
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let arguments = decoded.as_ref().unwrap_or(&call.arguments);
+    let command_field = command_of(arguments);
+    let semantic = classify_tool_call_with_semantics(&call.name, command_field, semantics);
+    let code_mode_patch = call.name.eq_ignore_ascii_case("exec")
+        && arguments.get("command").is_none()
+        && arguments.get("cmd").is_none()
+        && arguments
+            .get("input")
+            .and_then(Value::as_str)
+            .is_some_and(code_mode_has_patch);
+    let mutated = matches!(semantic, ToolSemantic::Mutate(_)) || code_mode_patch;
+    let command = command_field.and_then(command_text);
+    let mutated_path = mutated.then(|| file_path_of(arguments)).flatten();
+    let signature = format!(
+        "{}|{}",
+        call.name.to_ascii_lowercase(),
+        canonical_json(arguments)
+    );
+    PendingTrajectoryCall {
+        round,
+        signature,
+        mutated,
+        mutated_path,
+        command,
+    }
 }
 
 fn extract_trajectory_signals(
@@ -1465,11 +1513,9 @@ fn extract_trajectory_signals(
     start: usize,
     semantics: &ToolSemantics,
 ) -> TrajectorySignals {
-    let mut pending_by_id: std::collections::HashMap<
-        String,
-        (String, Option<String>, Option<String>),
-    > = std::collections::HashMap::new();
-    let mut pending_fifo: std::collections::VecDeque<(String, Option<String>, Option<String>)> =
+    let mut pending_by_id: std::collections::HashMap<String, PendingTrajectoryCall> =
+        std::collections::HashMap::new();
+    let mut pending_fifo: std::collections::VecDeque<PendingTrajectoryCall> =
         std::collections::VecDeque::new();
     let mut steps = Vec::new();
     for (index, message) in messages.iter().enumerate() {
@@ -1479,25 +1525,7 @@ fn extract_trajectory_signals(
         for block in &message.content {
             match block {
                 ContentBlock::ToolCall(call) => {
-                    let decoded = call
-                        .arguments
-                        .as_str()
-                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-                    let arguments = decoded.as_ref().unwrap_or(&call.arguments);
-                    let command_field = command_of(arguments);
-                    let semantic =
-                        classify_tool_call_with_semantics(&call.name, command_field, semantics);
-                    let command = command_field.and_then(command_text);
-                    let mutated_path = match semantic {
-                        ToolSemantic::Mutate(_) => file_path_of(arguments),
-                        _ => None,
-                    };
-                    let signature = format!(
-                        "{}|{}",
-                        call.name.to_ascii_lowercase(),
-                        canonical_json(arguments)
-                    );
-                    let info = (signature, mutated_path, command);
+                    let info = trajectory_call(index, call, semantics);
                     if call.id.is_empty() {
                         pending_fifo.push_back(info);
                     } else {
@@ -1510,7 +1538,7 @@ fn extract_trajectory_signals(
                     } else {
                         pending_fifo.pop_front()
                     };
-                    let Some((signature, mutated_path, command)) = info else {
+                    let Some(info) = info else {
                         continue;
                     };
                     let text = result
@@ -1518,21 +1546,24 @@ fn extract_trajectory_signals(
                         .iter()
                         .filter_map(text_of)
                         .collect::<Vec<_>>()
-                        .join(
-                            "
-",
-                        );
+                        .join("\n");
                     let is_error = result.is_error == Some(true);
-                    let verification = command.as_deref().is_some_and(verification_command)
-                        && command
-                            .as_deref()
-                            .is_some_and(|cmd| !command_masks_exit(cmd));
+                    let hard_error = is_error || classify_text(&text).0 >= HARD;
+                    let verification = info.command.as_deref().is_some_and(|command| {
+                        verification_command(command) && verification_command_is_trusted(command)
+                    });
+                    let verification_outcome = verification
+                        .then(|| verification_outcome(&text, is_error))
+                        .flatten();
                     steps.push(TrajectoryStep {
-                        signature,
+                        round: info.round,
+                        signature: info.signature,
                         result: result_fingerprint(&text),
-                        is_error,
-                        mutated_path,
+                        hard_error,
+                        mutated: info.mutated,
+                        mutated_path: info.mutated_path,
                         verification,
+                        verification_outcome,
                     });
                 }
                 _ => {}
@@ -1540,56 +1571,15 @@ fn extract_trajectory_signals(
         }
     }
 
-    let signatures: Vec<&str> = steps.iter().map(|step| step.signature.as_str()).collect();
-    let recent_steps = steps.len().saturating_sub(10);
-    let recent = &steps[recent_steps..];
-    let mut repeated_result = false;
-    let mut repeated_call = false;
-    let mut signature_counts: std::collections::HashMap<(&str, &str), usize> =
-        std::collections::HashMap::new();
-    let mut call_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for step in recent {
-        let entry = signature_counts
-            .entry((step.signature.as_str(), step.result.as_str()))
-            .or_default();
-        *entry += 1;
-        repeated_result |= *entry >= 3;
-        let calls = call_counts.entry(step.signature.as_str()).or_default();
-        *calls += 1;
-        repeated_call |= *calls >= 5;
-    }
-    let alternating = signatures.len() >= 6
-        && signatures[signatures.len() - 6] == signatures[signatures.len() - 4]
-        && signatures[signatures.len() - 4] == signatures[signatures.len() - 2]
-        && signatures[signatures.len() - 5] == signatures[signatures.len() - 3]
-        && signatures[signatures.len() - 3] == signatures[signatures.len() - 1]
-        && signatures[signatures.len() - 6] != signatures[signatures.len() - 5];
-    let mut error_streak = 0u32;
-    for step in steps.iter().rev() {
-        let (severity, _) = classify_text(&step.result);
-        if step.is_error || severity >= HARD {
-            error_streak += 1;
-        } else {
-            break;
-        }
-    }
-    let mut path_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for step in recent {
-        if let Some(path) = step.mutated_path.as_deref() {
-            let count = path_counts.entry(path).or_default();
-            *count += 1;
-        }
-    }
-    let same_file_churn = path_counts.values().any(|count| *count >= 5);
-    let mut last_edit: Option<usize> = None;
+    let mut last_mutation: Option<usize> = None;
     let mut last_green: Option<usize> = None;
     let mut last_failed: Option<usize> = None;
     for (index, step) in steps.iter().enumerate() {
-        if step.mutated_path.is_some() {
-            last_edit = Some(index);
+        if step.mutated {
+            last_mutation = Some(index);
         }
         if step.verification {
-            match verification_outcome(&step.result, step.is_error) {
+            match step.verification_outcome {
                 Some(true) => last_green = Some(index),
                 Some(false) => last_failed = Some(index),
                 None => {}
@@ -1597,10 +1587,77 @@ fn extract_trajectory_signals(
         }
     }
     let edits_since_verification =
-        last_edit.is_some_and(|edit| last_green.is_none_or(|green| edit > green));
-    let verification_failed = last_failed.is_some_and(|failed| {
-        last_edit.is_some_and(|edit| failed > edit) && last_green.is_none_or(|green| failed > green)
-    });
+        last_mutation.is_some_and(|edit| last_green.is_none_or(|green| edit > green));
+    let verification_failed =
+        last_failed.is_some_and(|failed| last_green.is_none_or(|green| failed > green));
+
+    let loop_anchor = last_mutation
+        .map_or(0, |edit| edit + 1)
+        .max(last_green.map_or(0, |green| green + 1));
+    let loop_steps = &steps[loop_anchor.min(steps.len())..];
+    let mut result_counts: std::collections::HashMap<(&str, &str), HashSet<usize>> =
+        std::collections::HashMap::new();
+    let mut call_rounds: std::collections::HashMap<&str, HashSet<usize>> =
+        std::collections::HashMap::new();
+    for step in loop_steps {
+        if step.verification && step.verification_outcome == Some(true) {
+            continue;
+        }
+        result_counts
+            .entry((step.signature.as_str(), step.result.as_str()))
+            .or_default()
+            .insert(step.round);
+        call_rounds
+            .entry(step.signature.as_str())
+            .or_default()
+            .insert(step.round);
+    }
+    let repeated_result = result_counts.values().any(|rounds| rounds.len() >= 3);
+    let repeated_call = call_rounds.values().any(|rounds| rounds.len() >= 5);
+
+    let mut round_signatures: std::collections::BTreeMap<usize, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for step in &steps {
+        let entry = round_signatures.entry(step.round).or_default();
+        let signature = step.signature.as_str();
+        if !entry.contains(&signature) {
+            entry.push(signature);
+        }
+    }
+    let single_round_signatures: Vec<&str> = round_signatures
+        .values()
+        .filter_map(|signatures| (signatures.len() == 1).then_some(signatures[0]))
+        .collect();
+    let alternating = single_round_signatures.len() >= 6
+        && single_round_signatures[single_round_signatures.len() - 6]
+            == single_round_signatures[single_round_signatures.len() - 4]
+        && single_round_signatures[single_round_signatures.len() - 4]
+            == single_round_signatures[single_round_signatures.len() - 2]
+        && single_round_signatures[single_round_signatures.len() - 5]
+            == single_round_signatures[single_round_signatures.len() - 3]
+        && single_round_signatures[single_round_signatures.len() - 3]
+            == single_round_signatures[single_round_signatures.len() - 1]
+        && single_round_signatures[single_round_signatures.len() - 6]
+            != single_round_signatures[single_round_signatures.len() - 5];
+
+    let mut error_streak = 0u32;
+    for step in steps.iter().rev() {
+        if step.hard_error {
+            error_streak += 1;
+        } else {
+            break;
+        }
+    }
+
+    let recent_start = steps.len().saturating_sub(10);
+    let mut path_rounds: std::collections::HashMap<&str, HashSet<usize>> =
+        std::collections::HashMap::new();
+    for step in &steps[recent_start..] {
+        if let Some(path) = step.mutated_path.as_deref() {
+            path_rounds.entry(path).or_default().insert(step.round);
+        }
+    }
+    let same_file_churn = path_rounds.values().any(|rounds| rounds.len() >= 5);
 
     TrajectorySignals {
         loop_repeated_result: repeated_result,
@@ -1654,38 +1711,167 @@ fn file_path_of(arguments: &Value) -> Option<String> {
 
 fn result_fingerprint(text: &str) -> String {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let truncated: String = normalized.chars().take(512).collect();
-    format!("{}:{truncated}", normalized.len())
+    let mut first = DefaultHasher::new();
+    let mut second = DefaultHasher::new();
+    normalized.hash(&mut first);
+    normalized.len().hash(&mut second);
+    normalized.hash(&mut second);
+    format!(
+        "v2:{}:{:016x}:{:016x}",
+        normalized.len(),
+        first.finish(),
+        second.finish()
+    )
 }
 
-fn command_masks_exit(command: &str) -> bool {
-    let trimmed = command.trim();
-    trimmed.ends_with('&')
-        || trimmed.contains('|')
-        || trimmed.contains(';')
-        || trimmed.contains('`')
-        || trimmed.contains("$(")
-        || trimmed.contains('>')
-        || trimmed.contains('<')
+fn strip_fd_duplication(command: &str) -> String {
+    command.replace("2>&1", "").replace("1>&2", "")
+}
+
+fn verification_command_is_trusted(command: &str) -> bool {
+    let cleaned = strip_fd_duplication(command);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    for (index, character, quote) in quoted_chars(&cleaned) {
+        if quote.is_some() {
+            continue;
+        }
+        match character {
+            '`' | ';' | '|' | '>' | '<' => return false,
+            '$' if cleaned[index..].starts_with("$(") => return false,
+            '&' => {
+                let previous = index > 0 && cleaned.as_bytes().get(index - 1) == Some(&b'&');
+                let next = cleaned.as_bytes().get(index + 1) == Some(&b'&');
+                if !previous && !next {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    let segments = split_unquoted_double_ampersand(&cleaned);
+    if segments.is_empty() {
+        return false;
+    }
+    let last = segments.last().copied().unwrap_or_default().trim();
+    let last_word = shell_words(last)
+        .next()
+        .map(program_name)
+        .unwrap_or_default();
+    !matches!(last_word, "true" | ":" | "echo" | "printf" | "exit")
+}
+
+fn split_unquoted_double_ampersand(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let bytes = command.as_bytes();
+    let mut index = 0usize;
+    let quoted = quoted_chars(command).collect::<Vec<_>>();
+    let mut quote_at = 0usize;
+    while index + 1 < bytes.len() {
+        while quote_at < quoted.len() && quoted[quote_at].0 < index {
+            quote_at += 1;
+        }
+        let quoted_here = quoted
+            .get(quote_at)
+            .is_some_and(|(at, _, quote)| *at == index && quote.is_some());
+        if !quoted_here && bytes[index] == b'&' && bytes[index + 1] == b'&' {
+            segments.push(command[start..index].trim());
+            index += 2;
+            start = index;
+            continue;
+        }
+        index += 1;
+    }
+    segments.push(command[start..].trim());
+    segments
+        .into_iter()
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+fn verification_program<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
+    let mut index = 0usize;
+    while index < words.len() {
+        let program = program_name(words[index]);
+        match program {
+            "env" => {
+                index += 1;
+                while index < words.len() && words[index].starts_with('-') {
+                    index += 1;
+                }
+                while index < words.len() && words[index].contains('=') {
+                    index += 1;
+                }
+            }
+            "uv" if words.get(index + 1) == Some(&"run") => {
+                index += 2;
+                while index < words.len() && words[index].starts_with('-') {
+                    index += 1;
+                }
+            }
+            "timeout" => {
+                index += 1;
+                while index < words.len() && words[index].starts_with('-') {
+                    index += 1;
+                }
+                if index < words.len()
+                    && words[index]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit())
+                {
+                    index += 1;
+                }
+            }
+            "command" => {
+                index += 1;
+                while index < words.len() && words[index].starts_with('-') {
+                    index += 1;
+                }
+            }
+            "python" | "python3"
+                if words.get(index + 1) == Some(&"-m") && words.get(index + 2).is_some() =>
+            {
+                index += 2;
+                return Some((program_name(words[index]), &words[index + 1..]));
+            }
+            _ => return Some((program, &words[index + 1..])),
+        }
+    }
+    None
+}
+
+fn verification_probe(args: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "--help" | "-h" | "--version" | "-V" | "--collect-only" | "--exit-zero" | "--watch"
+        )
+    })
 }
 
 fn verification_command(command: &str) -> bool {
     shell_segments(command).any(|segment| {
         let words = shell_words(segment).collect::<Vec<_>>();
-        let Some(program) = words.first().map(|word| program_name(word)) else {
+        let Some((program, args)) = verification_program(&words) else {
             return false;
         };
-        let args = &words[1..];
+        if verification_probe(args) {
+            return false;
+        }
         match program {
             "pytest" | "py.test" | "mypy" | "ruff" | "tsc" | "vitest" | "jest" | "tox" | "nox" => {
-                !args
-                    .iter()
-                    .any(|arg| *arg == "--help" || *arg == "--version")
+                true
             }
             "cargo" => args
                 .first()
-                .is_some_and(|arg| matches!(*arg, "test" | "check" | "build")),
-            "go" => args.first() == Some(&"test"),
+                .is_some_and(|arg| matches!(*arg, "test" | "check" | "build" | "clippy")),
+            "go" => args
+                .first()
+                .is_some_and(|arg| matches!(*arg, "test" | "vet" | "build")),
             "npm" | "pnpm" | "yarn" => {
                 args.first() == Some(&"test")
                     || (args.first() == Some(&"run")
@@ -1695,13 +1881,39 @@ fn verification_command(command: &str) -> bool {
             }
             "make" => args
                 .first()
-                .is_some_and(|arg| matches!(*arg, "test" | "check")),
-            "python" | "python3" => args
-                .windows(2)
-                .any(|pair| pair[0] == "-m" && pair[1] == "pytest"),
+                .is_some_and(|arg| matches!(*arg, "test" | "check" | "lint")),
             _ => false,
         }
     })
+}
+
+fn truncated_output(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "output truncated",
+        "truncated output",
+        "... truncated",
+        "[truncated]",
+        "<truncated>",
+        "output too long",
+        "maximum output length",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn structured_verification_status(text: &str) -> Option<bool> {
+    let value = serde_json::Deserializer::from_str(text)
+        .into_iter::<Value>()
+        .next()
+        .and_then(|result| result.ok())?;
+    if value.get("success").and_then(Value::as_bool) == Some(false) {
+        return Some(false);
+    }
+    if let Some(exit_code) = value.get("exit_code").and_then(Value::as_i64) {
+        return Some(exit_code == 0);
+    }
+    None
 }
 
 fn verification_outcome(text: &str, is_error: bool) -> Option<bool> {
@@ -1709,10 +1921,19 @@ fn verification_outcome(text: &str, is_error: bool) -> Option<bool> {
     if is_error || classify_text(text).0 >= HARD {
         return Some(false);
     }
+    if structured_verification_status(text) == Some(false) {
+        return Some(false);
+    }
     let failed =
         TEST_FAILURE_LITERAL.iter().any(|p| lower.contains(p)) || has_nonzero_failure_count(&lower);
     if failed {
         return Some(false);
+    }
+    if truncated_output(text) {
+        return None;
+    }
+    if structured_verification_status(text) == Some(true) {
+        return Some(true);
     }
     let passed = TEST_PASS_PHRASES.iter().any(|p| lower.contains(p))
         || lower.contains("tests passed")
@@ -3981,5 +4202,119 @@ mod tests {
         ));
         let signals = ToolSignals::from_request(&with_messages(messages), None);
         assert!(signals.edits_since_verification);
+    }
+
+    #[test]
+    fn long_results_with_identical_prefix_do_not_collide() {
+        let prefix = "x".repeat(600);
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        for index in 0..3 {
+            let id = format!("call_{index}");
+            messages.push(call_message(
+                &id,
+                "Read",
+                json!({"file_path": "src/main.py"}),
+            ));
+            messages.push(result_message(&id, &format!("{prefix}{index}")));
+        }
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(!signals.loop_repeated_result);
+    }
+
+    #[test]
+    fn repeated_green_test_runs_without_edits_are_not_a_loop() {
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        for index in 0..5 {
+            let id = format!("test_{index}");
+            messages.push(call_message(&id, "Bash", json!({"command": "cargo test"})));
+            messages.push(result_message(&id, "test result: ok. 3 passed; 0 failed"));
+        }
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(!signals.loop_repeated_result);
+        assert!(!signals.loop_repeated_call);
+        assert!(!signals.edits_since_verification);
+    }
+
+    #[test]
+    fn bash_and_apply_patch_mutations_need_reverification() {
+        for (name, arguments) in [
+            ("Bash", json!({"command": "sed -i 's/a/b/' src/lib.rs"})),
+            (
+                "apply_patch",
+                json!({"patch": "*** Begin Patch\n*** End Patch"}),
+            ),
+        ] {
+            let mut messages = vec![Message::text(Role::User, "fix the build")];
+            messages.push(call_message(
+                "edit_1",
+                "Edit",
+                json!({"file_path": "src/lib.rs"}),
+            ));
+            messages.push(result_message("edit_1", "edit applied"));
+            messages.push(call_message(
+                "test_1",
+                "Bash",
+                json!({"command": "cargo test"}),
+            ));
+            messages.push(result_message(
+                "test_1",
+                "test result: ok. 1 passed; 0 failed",
+            ));
+            messages.push(call_message("mutate_2", name, arguments));
+            messages.push(result_message("mutate_2", "applied"));
+            let signals = ToolSignals::from_request(&with_messages(messages), None);
+            assert!(signals.edits_since_verification, "{name}");
+        }
+    }
+
+    #[test]
+    fn safe_verification_chains_and_fd_duplication_are_trusted() {
+        for command in ["cd repo && cargo test", "cargo test 2>&1"] {
+            let mut messages = vec![Message::text(Role::User, "fix the build")];
+            messages.push(call_message(
+                "edit_1",
+                "Edit",
+                json!({"file_path": "src/lib.rs"}),
+            ));
+            messages.push(result_message("edit_1", "edit applied"));
+            messages.push(call_message("test_1", "Bash", json!({"command": command})));
+            messages.push(result_message(
+                "test_1",
+                "test result: ok. 1 passed; 0 failed",
+            ));
+            let signals = ToolSignals::from_request(&with_messages(messages), None);
+            assert!(!signals.edits_since_verification, "{command}");
+        }
+    }
+
+    #[test]
+    fn status_masking_probes_and_truncated_output_are_not_green() {
+        for (command, output) in [
+            (
+                "cargo test; echo done",
+                "test result: ok. 1 passed; 0 failed",
+            ),
+            (
+                "cargo test -- --collect-only",
+                "test result: ok. 1 passed; 0 failed",
+            ),
+            (
+                "cargo test",
+                "test result: ok. 1 passed; 0 failed\noutput truncated",
+            ),
+            ("cargo test && true", "test result: ok. 1 passed; 0 failed"),
+        ] {
+            let mut messages = vec![Message::text(Role::User, "fix the build")];
+            messages.push(call_message(
+                "edit_1",
+                "Edit",
+                json!({"file_path": "src/lib.rs"}),
+            ));
+            messages.push(result_message("edit_1", "edit applied"));
+            messages.push(call_message("test_1", "Bash", json!({"command": command})));
+            messages.push(result_message("test_1", output));
+            let signals = ToolSignals::from_request(&with_messages(messages), None);
+            assert!(signals.edits_since_verification, "{command}");
+        }
     }
 }

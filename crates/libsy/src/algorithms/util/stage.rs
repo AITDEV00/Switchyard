@@ -59,6 +59,7 @@ const SEVERITY_CRITICAL: f32 = 1.0;
 const CAPABLE_HOLD_KEY: &str = "capable_hold_turns";
 const EFFICIENT_HOLD_KEY: &str = "efficient_hold_turns";
 const PREVIOUS_TIER_KEY: &str = "stage_previous_tier";
+pub(crate) const UNVERIFIED_COMPLETION_KEY: &str = "unverified_completion";
 
 /// Counts final stage-router choices by decision source and semantic target.
 const ROUTING_DECISIONS_METRIC: &str = "switchyard.stage_router.routing_decisions";
@@ -187,7 +188,7 @@ const HARD_TEXT_CUES: &[&str] = &[
     "memory leak",
 ];
 
-fn has_hard_text_cue(request: &Request) -> bool {
+pub(crate) fn has_hard_text_cue(request: &Request) -> bool {
     let Some(message) = request
         .llm_request
         .messages
@@ -207,7 +208,13 @@ fn has_hard_text_cue(request: &Request) -> bool {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    HARD_TEXT_CUES.iter().any(|cue| text.contains(cue))
+    let tokens = text
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    HARD_TEXT_CUES
+        .iter()
+        .any(|cue| tokens.iter().any(|token| token.starts_with(cue)))
 }
 
 /// What produced a decision — for stats and explainability.
@@ -971,6 +978,31 @@ impl Classifier for StageClassifier {
             }
             PickOutcome::ConsultClassifier { .. } => Ok((Self::abstain(), None)),
         }
+    }
+
+    fn tracks_answers(&self) -> bool {
+        true
+    }
+
+    fn observe_answer(&self, state: &mut State, answer: crate::core::algorithm::AnswerSummary) {
+        if !answer.final_reply {
+            return;
+        }
+        let unverified = state
+            .tool_signals
+            .as_ref()
+            .is_some_and(|signals| signals.edits_since_verification || signals.verification_failed);
+        if !unverified {
+            return;
+        }
+        let next = match state.extra.get(UNVERIFIED_COMPLETION_KEY) {
+            Some(StateValue::Count(count)) => count.saturating_add(1),
+            _ => 1,
+        };
+        state.extra.insert(
+            UNVERIFIED_COMPLETION_KEY.to_string(),
+            StateValue::Count(next),
+        );
     }
 }
 

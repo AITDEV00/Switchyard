@@ -31,6 +31,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 pub mod eligibility;
+pub mod plan;
+mod tiers;
 
 use super::fall_through::FallThrough;
 use super::stage::{StageRouterConfig, build_stage_route};
@@ -67,6 +69,11 @@ impl StageCascade {
     /// includes a fallback judge that is absent, retains verdicts, or is not a
     /// tiered decision judge.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
+        if config.route_plan.is_some() {
+            return Ok(Self {
+                route: tiers::build_tiered_route(config)?,
+            });
+        }
         let fallback =
             config
                 .llm_fallback
@@ -105,5 +112,17 @@ impl Algorithm for StageCascade {
         request: switchyard_protocol::Request,
     ) -> Result<RoutingOutcome> {
         self.route.execute(driver, request).await
+    }
+
+    fn tracks_answers(&self) -> bool {
+        self.route.tracks_answers()
+    }
+
+    async fn observe_answer(
+        &self,
+        session_id: &str,
+        answer: crate::core::algorithm::AnswerSummary,
+    ) {
+        self.route.observe_answer(session_id, answer).await;
     }
 }
