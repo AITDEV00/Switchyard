@@ -192,8 +192,17 @@ impl DecisionJudgeConfig {
 }
 
 #[derive(Clone, Debug)]
+struct TierSelection {
+    category: Option<Category>,
+    selected: String,
+    confidence: Option<f64>,
+    margin: Option<f64>,
+    provider_confidence: Option<f64>,
+}
+
+#[derive(Clone)]
 enum CachedDecision {
-    Tier(Category),
+    Tier(TierSelection),
     Score(f64),
 }
 
@@ -271,13 +280,15 @@ impl DecisionClassifier {
             })
             .unwrap_or_default();
         let config = format!(
-            "{}|{:?}|{}|{tiers}|{:?}|{}|{:?}",
+            "{}|{:?}|{}|{tiers}|{:?}|{}|{:?}|{:.6}|{:.6}",
             judge.as_str(),
             self.input.recent_turn_window,
             self.omit_inline_instructions,
             self.config.cutoff,
             self.config.apply_cutoff_to,
             self.config.judge_deadline_ms,
+            self.config.min_selected_probability,
+            self.config.min_margin,
         );
         let key = format!("{messages}\u{0}{question}\u{0}{config}");
         (key.len() <= MAX_CACHE_KEY_BYTES).then_some(key)
@@ -578,7 +589,7 @@ impl DecisionClassifier {
         decision: DecisionRequest,
         driver: &Driver,
         judge: &ModelId,
-    ) -> Result<Option<Category>> {
+    ) -> Result<TierSelection> {
         let response = driver.call_decision(decision, judge.clone()).await?;
         let answer = response
             .answers
@@ -595,20 +606,48 @@ impl DecisionClassifier {
             ));
         };
         self.validated_choice(selected, probabilities.as_ref(), judge)?;
+        let (confidence, margin) = probabilities
+            .as_ref()
+            .map(|probabilities| {
+                let selected_value = probabilities
+                    .get(selected)
+                    .map(|probability| probability.0)
+                    .unwrap_or(0.0);
+                let best_other = probabilities
+                    .iter()
+                    .filter(|(id, _)| id.as_str() != selected.as_str())
+                    .map(|(_, probability)| probability.0)
+                    .fold(0.0_f64, f64::max);
+                (Some(selected_value), Some(selected_value - best_other))
+            })
+            .unwrap_or((None, None));
         if ABSTAIN_CHOICE_IDS.contains(&selected.as_str()) {
-            return Ok(None);
+            return Ok(TierSelection {
+                category: None,
+                selected: selected.clone(),
+                confidence,
+                margin,
+                provider_confidence: answer.provider_confidence.map(|confidence| confidence.0),
+            });
         }
-        self.config
+        let category = self
+            .config
             .tiers
             .as_ref()
             .and_then(|tiers| tiers.get(selected.as_str()).cloned())
-            .map(Some)
             .ok_or_else(|| {
                 LibsyError::invalid_decision(
                     judge.clone(),
                     format!("decision choice is not a tier: {selected}"),
                 )
-            })
+            })?;
+        Ok(TierSelection {
+            category: Some(category),
+            selected: selected.clone(),
+            confidence,
+            margin,
+            provider_confidence: answer.provider_confidence.map(|confidence| confidence.0),
+        })
     }
 }
 
@@ -630,13 +669,29 @@ impl Classifier for DecisionClassifier {
         let breaker_key = Self::breaker_key(request);
         let cached = cache_key.as_deref().and_then(|key| self.cache_get(key));
         if self.config.tiers.is_some() {
-            if let Some(CachedDecision::Tier(category)) = cached {
-                let category = capacity::clamp_category(request, driver, category);
+            if let Some(CachedDecision::Tier(selection)) = cached {
+                if let Some(category) = selection.category {
+                    let category = capacity::clamp_category(request, driver, category);
+                    let evidence = json!({
+                        "source": "decision_cache",
+                        "verdict": category.as_str(),
+                        "selected_choice": selection.selected,
+                        "selected_probability": selection.confidence,
+                        "margin": selection.margin,
+                        "provider_confidence": selection.provider_confidence,
+                    });
+                    return self.category_response(driver, category, evidence);
+                }
                 let evidence = json!({
-                    "source": "decision_cache",
-                    "verdict": category.as_str(),
+                    "source": "decision_cache_abstain",
+                    "selected_choice": selection.selected,
+                    "selected_probability": selection.confidence,
+                    "margin": selection.margin,
+                    "provider_confidence": selection.provider_confidence,
                 });
-                return self.category_response(driver, category, evidence);
+                driver.record_judgment(None, Some(evidence.clone()));
+                driver.set_evidence_if_empty(evidence);
+                return Ok((Classification::Ambiguous(vec![]), None));
             }
             if !self.breaker_allows(breaker_key) {
                 if self.fail_open {
@@ -652,20 +707,13 @@ impl Classifier for DecisionClassifier {
                     LlmClientError::General("decision judge cooling down".into()),
                 ));
             }
-            let category = match self
+            let selection = match self
                 .bounded(judge, self.try_select_tier(decision, driver, judge))
                 .await
             {
-                Ok(Some(category)) => {
+                Ok(selection) => {
                     self.note_success(breaker_key);
-                    category
-                }
-                Ok(None) => {
-                    self.note_success(breaker_key);
-                    let evidence = json!({"source": "decision_abstain"});
-                    driver.record_judgment(None, Some(evidence.clone()));
-                    driver.set_evidence_if_empty(evidence);
-                    return Ok((Classification::Ambiguous(vec![]), None));
+                    selection
                 }
                 Err(error) if self.fail_open => {
                     self.note_failure(breaker_key);
@@ -681,13 +729,28 @@ impl Classifier for DecisionClassifier {
                     return Err(error);
                 }
             };
+            let Some(category) = selection.category.clone() else {
+                let evidence = json!({
+                    "source": "decision_abstain",
+                    "selected_choice": selection.selected,
+                    "selected_probability": selection.confidence,
+                    "margin": selection.margin,
+                    "provider_confidence": selection.provider_confidence,
+                });
+                driver.record_judgment(None, Some(evidence.clone()));
+                driver.set_evidence_if_empty(evidence);
+                return Ok((Classification::Ambiguous(vec![]), None));
+            };
             if let Some(key) = cache_key {
-                self.cache_put(key, CachedDecision::Tier(category.clone()));
+                self.cache_put(key, CachedDecision::Tier(selection.clone()));
             }
             let category = capacity::clamp_category(request, driver, category);
             let evidence = json!({
                 "source": "decision_classifier",
                 "verdict": category.as_str(),
+                "selected_choice": selection.selected,
+                "selected_probability": selection.confidence,
+                "margin": selection.margin,
             });
             return self.category_response(driver, category, evidence);
         }

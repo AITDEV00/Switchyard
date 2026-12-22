@@ -267,7 +267,9 @@ impl TierStageClassifier {
             .and_then(|id| eligible.iter().find(|tier| tier.id == id).copied())
             .unwrap_or(default);
         let observation = classify_tool_signals(state.tool_signals.as_ref());
-        let ledger = self.ledger.record(request, &current.id, observation);
+        let ledger = self
+            .ledger
+            .record(request, &current.id, current.rank, observation);
         let last_was_judge = matches!(
             state.extra.get(SOURCE_KEY),
             Some(StateValue::String(source)) if source == "llm_classifier"
@@ -285,6 +287,7 @@ impl TierStageClassifier {
                 && current.rank > default.rank
                 && !ledger.recovery_ready_with(self.policy.min_recovery_streak)
                 && !last_was_judge
+                && !ledger.pinned
             {
                 current
             } else {
@@ -337,6 +340,7 @@ impl TierStageClassifier {
                     && current.rank > lower.rank
                     && !ledger.recovery_ready_with(self.policy.min_recovery_streak)
                     && !last_was_judge
+                    && !ledger.pinned
                 {
                     current
                 } else {
@@ -523,6 +527,8 @@ impl Processor for TierStageClassifier {
                     session_switches: ledger.session_switches,
                     proposed_tier: proposed.as_deref(),
                     action,
+                    reversals: ledger.reversals,
+                    pinned: ledger.pinned,
                 };
                 observer.emit_decision(request, &decision_observation);
                 state.extra.remove(PROPOSED_TIER_KEY);

@@ -40,6 +40,8 @@ pub struct DecisionObservation<'a> {
     pub session_switches: u32,
     pub proposed_tier: Option<&'a str>,
     pub action: &'a str,
+    pub reversals: u32,
+    pub pinned: bool,
 }
 
 #[derive(Debug)]
@@ -140,6 +142,8 @@ impl ObservationEmitter {
             "session_switches": observation.session_switches,
             "proposed_tier": observation.proposed_tier,
             "action": observation.action,
+            "reversals": observation.reversals,
+            "pinned": observation.pinned,
             "capacity_header_present": capacity_header_present,
             "judge_called": observation.source == "llm_classifier",
             "refs": {
@@ -305,6 +309,8 @@ mod tests {
             session_switches: 0,
             proposed_tier: Some("fast"),
             action: "served",
+            reversals: 0,
+            pinned: false,
         }
     }
 

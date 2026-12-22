@@ -48,6 +48,10 @@ struct SessionLedger {
     last_outcome: Option<OutcomeClass>,
     continuity_known: bool,
     switches: u32,
+    last_rank: Option<u32>,
+    last_direction: Option<i8>,
+    reversals: u32,
+    pinned: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -61,6 +65,8 @@ pub struct LedgerSnapshot {
     pub last_outcome: Option<OutcomeClass>,
     pub agent_switches: u32,
     pub session_switches: u32,
+    pub reversals: u32,
+    pub pinned: bool,
 }
 
 impl LedgerSnapshot {
@@ -99,6 +105,7 @@ impl SessionLedgerStore {
         &self,
         request: &Request,
         tier: &str,
+        rank: u32,
         observation: OutcomeObservation,
     ) -> LedgerSnapshot {
         let Some(key) = scoped_key(request) else {
@@ -128,6 +135,7 @@ impl SessionLedgerStore {
         let ledger = entries.entry(key).or_default();
         let continuity_known = ledger.last_seen.is_some();
         if ledger.tier.as_deref() != Some(tier) {
+            let previous_rank = ledger.last_rank;
             let previous_tier = ledger.tier.replace(tier.to_string());
             if previous_tier.is_some() {
                 ledger.switches = ledger.switches.saturating_add(1);
@@ -136,6 +144,18 @@ impl SessionLedgerStore {
                 ledger.recovery_streak = 0;
                 ledger.regression_streak = 0;
                 ledger.last_outcome = None;
+                let direction =
+                    previous_rank.map(|previous_rank| if rank > previous_rank { 1 } else { -1 });
+                if let (Some(previous_direction), Some(direction)) =
+                    (ledger.last_direction, direction)
+                    && previous_direction != direction
+                {
+                    ledger.reversals = ledger.reversals.saturating_add(1);
+                    if ledger.reversals >= 2 {
+                        ledger.pinned = true;
+                    }
+                }
+                ledger.last_direction = direction;
                 if let Some(session_key) = &session_key {
                     let mut switches = self.session_switches.lock();
                     if switches.len() >= self.max_entries
@@ -148,6 +168,7 @@ impl SessionLedgerStore {
                     *count = count.saturating_add(1);
                 }
             }
+            ledger.last_rank = Some(rank);
         }
         ledger.rounds_in_tier = ledger.rounds_in_tier.saturating_add(1);
         ledger.continuity_known = continuity_known;
@@ -157,6 +178,9 @@ impl SessionLedgerStore {
                 ledger.progress_streak = ledger.progress_streak.saturating_add(1);
                 ledger.recovery_streak = ledger.recovery_streak.saturating_add(1);
                 ledger.regression_streak = 0;
+                if ledger.pinned && ledger.progress_streak >= 3 {
+                    ledger.pinned = false;
+                }
             }
             OutcomeClass::Regression => {
                 ledger.regression_streak = ledger.regression_streak.saturating_add(1);
@@ -183,6 +207,8 @@ impl SessionLedgerStore {
                 .as_ref()
                 .and_then(|key| self.session_switches.lock().get(key).copied())
                 .unwrap_or(0),
+            reversals: ledger.reversals,
+            pinned: ledger.pinned,
         }
     }
 
@@ -213,6 +239,8 @@ impl SessionLedgerStore {
             last_outcome: ledger.last_outcome,
             agent_switches: ledger.switches,
             session_switches,
+            reversals: ledger.reversals,
+            pinned: ledger.pinned,
         }
     }
 
@@ -331,13 +359,13 @@ mod tests {
     fn recovery_requires_consecutive_progress_and_keeps_continuity_on_noise() {
         let store = SessionLedgerStore::default();
         let req = request("s1", "caller-a");
-        let first = store.record(&req, "fast", observation(OutcomeClass::Progress));
+        let first = store.record(&req, "fast", 0, observation(OutcomeClass::Progress));
         assert!(!first.recovery_ready_with(2), "cold start is not recovery");
-        let second = store.record(&req, "fast", observation(OutcomeClass::Progress));
+        let second = store.record(&req, "fast", 0, observation(OutcomeClass::Progress));
         assert!(second.recovery_ready_with(2));
-        let noisy = store.record(&req, "fast", observation(OutcomeClass::Unattributable));
+        let noisy = store.record(&req, "fast", 0, observation(OutcomeClass::Unattributable));
         assert_eq!(noisy.recovery_streak, 2);
-        let failed = store.record(&req, "fast", observation(OutcomeClass::Regression));
+        let failed = store.record(&req, "fast", 0, observation(OutcomeClass::Regression));
         assert_eq!(failed.recovery_streak, 0);
         assert!(!failed.recovery_ready_with(2));
     }
@@ -348,11 +376,13 @@ mod tests {
         let a = store.record(
             &request("s1", "caller-a"),
             "fast",
+            0,
             observation(OutcomeClass::Progress),
         );
         let b = store.record(
             &request("s1", "caller-b"),
             "fast",
+            0,
             observation(OutcomeClass::Progress),
         );
         assert!(!a.recovery_ready_with(2));
@@ -364,9 +394,9 @@ mod tests {
     fn tier_change_resets_tenure_streaks() {
         let store = SessionLedgerStore::default();
         let req = request("s1", "caller-a");
-        store.record(&req, "fast", observation(OutcomeClass::Progress));
-        store.record(&req, "fast", observation(OutcomeClass::Progress));
-        let switched = store.record(&req, "balanced", observation(OutcomeClass::Progress));
+        store.record(&req, "fast", 0, observation(OutcomeClass::Progress));
+        store.record(&req, "fast", 0, observation(OutcomeClass::Progress));
+        let switched = store.record(&req, "balanced", 10, observation(OutcomeClass::Progress));
         assert_eq!(switched.rounds_in_tier, 1);
         assert_eq!(switched.recovery_streak, 1);
         assert!(!switched.recovery_ready_with(2));
@@ -399,5 +429,20 @@ mod tests {
             classify_tool_signals(Some(&green)).class,
             OutcomeClass::Progress
         );
+    }
+    #[test]
+    fn repeated_direction_reversals_pin_the_session() {
+        let store = SessionLedgerStore::default();
+        let req = request("s1", "caller-a");
+        let _ = store.record(&req, "fast", 0, observation(OutcomeClass::Progress));
+        let _ = store.record(&req, "balanced", 10, observation(OutcomeClass::Progress));
+        let _ = store.record(&req, "fast", 0, observation(OutcomeClass::Progress));
+        let pinned = store.record(&req, "balanced", 10, observation(OutcomeClass::Progress));
+        assert_eq!(pinned.reversals, 2);
+        assert!(pinned.pinned);
+        let _ = store.record(&req, "balanced", 10, observation(OutcomeClass::Progress));
+        let recovered = store.record(&req, "balanced", 10, observation(OutcomeClass::Progress));
+        assert_eq!(recovered.progress_streak, 3);
+        assert!(!recovered.pinned);
     }
 }
