@@ -30,11 +30,11 @@ pub use algorithms::noop::Noop;
 pub use algorithms::passthrough::Passthrough;
 pub use algorithms::rand::{Random, RandomClassifier};
 pub use algorithms::stage::{LlmFallback, StageRouter, StageRouterConfig};
-pub use algorithms::stage_cascade::StageCascade;
 pub use algorithms::stage_cascade::eligibility::TierCapabilities;
 pub use algorithms::stage_cascade::plan::{
     StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageTierPlan,
 };
+pub use algorithms::stage_cascade::{StageCascade, decision_id as stage_cascade_decision_id};
 pub use algorithms::stage_review::{StageReview, StageReviewConfig};
 pub use algorithms::subagent::{SubagentRouter, SubagentRouterConfig};
 pub use algorithms::util::affinity::{AffinityRouter, ClassifyTrigger};

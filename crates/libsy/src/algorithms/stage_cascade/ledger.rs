@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use switchyard_protocol::Request;
 
-use crate::algorithms::util::tool_signals::ToolSignals;
+use crate::algorithms::util::tool_signals::{FailingSet, ToolSignals, failing_set_delta};
 
 pub const MAX_LEDGER_ENTRIES: usize = 4096;
 pub const LEDGER_TTL: Duration = Duration::from_secs(30 * 60);
@@ -31,10 +31,11 @@ pub enum OutcomeReason {
     NoSignal,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutcomeObservation {
     pub class: OutcomeClass,
     pub reason: OutcomeReason,
+    pub failing_set: FailingSet,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -52,6 +53,7 @@ struct SessionLedger {
     last_direction: Option<i8>,
     reversals: u32,
     pinned: bool,
+    failing_set: FailingSet,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -67,6 +69,7 @@ pub struct LedgerSnapshot {
     pub session_switches: u32,
     pub reversals: u32,
     pub pinned: bool,
+    pub failing_set: FailingSet,
 }
 
 impl LedgerSnapshot {
@@ -144,6 +147,7 @@ impl SessionLedgerStore {
                 ledger.recovery_streak = 0;
                 ledger.regression_streak = 0;
                 ledger.last_outcome = None;
+                ledger.failing_set = FailingSet::Unknown;
                 let direction =
                     previous_rank.map(|previous_rank| if rank > previous_rank { 1 } else { -1 });
                 if let (Some(previous_direction), Some(direction)) =
@@ -173,7 +177,16 @@ impl SessionLedgerStore {
         ledger.rounds_in_tier = ledger.rounds_in_tier.saturating_add(1);
         ledger.continuity_known = continuity_known;
         ledger.last_seen = Some(now);
-        match observation.class {
+        let shrunk = observation.reason == OutcomeReason::VerificationFailed
+            && failing_set_delta(&ledger.failing_set, &observation.failing_set)
+                .is_some_and(|delta| delta.is_clean_shrink());
+        let effective_class = if shrunk {
+            OutcomeClass::Progress
+        } else {
+            observation.class
+        };
+        ledger.failing_set = observation.failing_set.clone();
+        match effective_class {
             OutcomeClass::Progress => {
                 ledger.progress_streak = ledger.progress_streak.saturating_add(1);
                 ledger.recovery_streak = ledger.recovery_streak.saturating_add(1);
@@ -193,7 +206,7 @@ impl SessionLedgerStore {
             }
             OutcomeClass::Unattributable => {}
         }
-        ledger.last_outcome = Some(observation.class);
+        ledger.last_outcome = Some(effective_class);
         LedgerSnapshot {
             tier: ledger.tier.clone(),
             rounds_in_tier: ledger.rounds_in_tier,
@@ -209,6 +222,7 @@ impl SessionLedgerStore {
                 .unwrap_or(0),
             reversals: ledger.reversals,
             pinned: ledger.pinned,
+            failing_set: ledger.failing_set.clone(),
         }
     }
 
@@ -251,6 +265,7 @@ impl SessionLedgerStore {
             session_switches,
             reversals: ledger.reversals,
             pinned: ledger.pinned,
+            failing_set: ledger.failing_set.clone(),
         }
     }
 
@@ -265,6 +280,7 @@ pub fn classify_tool_signals(signals: Option<&ToolSignals>) -> OutcomeObservatio
         return OutcomeObservation {
             class: OutcomeClass::Unattributable,
             reason: OutcomeReason::NoSignal,
+            failing_set: FailingSet::Unknown,
         };
     };
     if signals.loop_repeated_result
@@ -276,18 +292,21 @@ pub fn classify_tool_signals(signals: Option<&ToolSignals>) -> OutcomeObservatio
         return OutcomeObservation {
             class: OutcomeClass::NoProgress,
             reason: OutcomeReason::Loop,
+            failing_set: signals.failing_set.clone(),
         };
     }
     if signals.verification_failed {
         return OutcomeObservation {
             class: OutcomeClass::Regression,
             reason: OutcomeReason::VerificationFailed,
+            failing_set: signals.failing_set.clone(),
         };
     }
     if signals.severity >= 0.7 && signals.edits_since_verification {
         return OutcomeObservation {
             class: OutcomeClass::Regression,
             reason: OutcomeReason::HardFailure,
+            failing_set: signals.failing_set.clone(),
         };
     }
     if signals.tests_passed
@@ -297,17 +316,20 @@ pub fn classify_tool_signals(signals: Option<&ToolSignals>) -> OutcomeObservatio
         return OutcomeObservation {
             class: OutcomeClass::Progress,
             reason: OutcomeReason::VerifiedGreenAfterEdit,
+            failing_set: signals.failing_set.clone(),
         };
     }
     if signals.edits_since_verification {
         return OutcomeObservation {
             class: OutcomeClass::NoProgress,
             reason: OutcomeReason::UnverifiedEdit,
+            failing_set: signals.failing_set.clone(),
         };
     }
     OutcomeObservation {
         class: OutcomeClass::Unattributable,
         reason: OutcomeReason::Activity,
+        failing_set: signals.failing_set.clone(),
     }
 }
 
@@ -327,6 +349,7 @@ fn scoped_key(request: &Request) -> Option<String> {
     let metadata = request.metadata.as_ref()?;
     let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
     let agent = metadata.agent_id.as_deref().unwrap_or("");
+    let task = metadata.task_id.as_deref().unwrap_or("");
     let caller_scope = request
         .metadata
         .as_ref()
@@ -334,7 +357,9 @@ fn scoped_key(request: &Request) -> Option<String> {
         .and_then(|headers| headers.get("x-switchyard-caller-scope"))
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    Some(format!("{caller_scope}\u{1f}{session}\u{1f}{agent}"))
+    Some(format!(
+        "{caller_scope}\u{1f}{session}\u{1f}{agent}\u{1f}{task}"
+    ))
 }
 
 #[cfg(test)]
@@ -362,6 +387,7 @@ mod tests {
         OutcomeObservation {
             class,
             reason: OutcomeReason::Activity,
+            failing_set: FailingSet::Unknown,
         }
     }
 
@@ -454,5 +480,46 @@ mod tests {
         let recovered = store.record(&req, "balanced", 10, observation(OutcomeClass::Progress));
         assert_eq!(recovered.progress_streak, 3);
         assert!(!recovered.pinned);
+    }
+
+    #[test]
+    fn failing_set_shrink_counts_as_recovery_only_without_new_failures() {
+        let store = SessionLedgerStore::default();
+        let req = request("s1", "caller-a");
+        let failing = OutcomeObservation {
+            class: OutcomeClass::Regression,
+            reason: OutcomeReason::VerificationFailed,
+            failing_set: FailingSet::Known(vec!["test_a".into(), "test_b".into()]),
+        };
+        let _ = store.record(&req, "fast", 0, failing.clone());
+        let shrunk = OutcomeObservation {
+            failing_set: FailingSet::Known(vec!["test_a".into()]),
+            ..failing.clone()
+        };
+        let progress = store.record(&req, "fast", 0, shrunk);
+        assert_eq!(progress.progress_streak, 1);
+        assert_eq!(progress.recovery_streak, 1);
+        assert_eq!(progress.last_outcome, Some(OutcomeClass::Progress));
+        let regressed = OutcomeObservation {
+            failing_set: FailingSet::Known(vec!["test_a".into(), "test_b".into()]),
+            ..failing.clone()
+        };
+        let reset = store.record(&req, "fast", 0, regressed);
+        assert_eq!(reset.progress_streak, 0);
+        assert_eq!(reset.recovery_streak, 0);
+    }
+
+    #[test]
+    fn task_id_isolates_ledger_state() {
+        let store = SessionLedgerStore::default();
+        let mut first = request("s1", "caller-a");
+        first.metadata.as_mut().expect("metadata").task_id = Some("task-1".into());
+        let mut second = request("s1", "caller-a");
+        second.metadata.as_mut().expect("metadata").task_id = Some("task-2".into());
+        let _ = store.record(&first, "fast", 0, observation(OutcomeClass::Progress));
+        let other = store.record(&second, "fast", 0, observation(OutcomeClass::Progress));
+        assert!(!other.recovery_ready_with(2));
+        let first_again = store.record(&first, "fast", 0, observation(OutcomeClass::Progress));
+        assert!(first_again.recovery_ready_with(2));
     }
 }

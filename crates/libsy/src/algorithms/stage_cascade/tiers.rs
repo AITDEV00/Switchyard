@@ -33,6 +33,7 @@ const SOURCE_KEY: &str = "stage_tier_source";
 const LAST_DECISION_CONTEXT_KEY: &str = "stage_tier_decision_context";
 const PROPOSED_TIER_KEY: &str = "stage_tier_proposed";
 const LAST_DECISION_COMPLETED_KEY: &str = "stage_tier_decision_completed";
+pub const DECISION_ID_STATE_KEY: &str = "stage_cascade_decision_id";
 const HOLD_PREFIX: &str = "stage_tier_hold:";
 
 fn hold_key(id: &str) -> String {
@@ -471,6 +472,11 @@ impl Processor for TierStageClassifier {
                     StateValue::String(id) => Some(id.clone()),
                     _ => None,
                 });
+            let decision_id = uuid::Uuid::now_v7().to_string();
+            state.extra.insert(
+                DECISION_ID_STATE_KEY.to_string(),
+                StateValue::String(decision_id.clone()),
+            );
             if let Some(observer) = &self.observer {
                 let source = state
                     .extra
@@ -506,7 +512,6 @@ impl Processor for TierStageClassifier {
                 } else {
                     "served"
                 };
-                let decision_id = uuid::Uuid::now_v7().to_string();
                 let decision_observation = DecisionObservation {
                     decision_id: &decision_id,
                     plan_fingerprint: &self.plan.fingerprint,
@@ -529,6 +534,7 @@ impl Processor for TierStageClassifier {
                     action,
                     reversals: ledger.reversals,
                     pinned: ledger.pinned,
+                    failing_set: &observation.failing_set,
                 };
                 observer.emit_decision(request, &decision_observation);
                 state.extra.remove(PROPOSED_TIER_KEY);

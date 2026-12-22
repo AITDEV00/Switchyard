@@ -68,6 +68,7 @@ pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 const HEADER_SELECTED_MODEL: &str = "x-model-router-selected-model";
+const HEADER_DECISION_ID: &str = "x-switchyard-decision-id";
 const FORWARDED_UPSTREAM_HEADERS: &[&str] = &[
     "baggage",
     "openai-processing-ms",
@@ -1209,6 +1210,12 @@ async fn handle_llm_request(
         response
     };
 
+    let decision_id = response
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.extra_metadata.as_ref())
+        .and_then(|extra| extra.get("decision_id"))
+        .cloned();
     let upstream_headers = std::mem::take(&mut response.upstream_headers);
     let response_model = provider_model.clone();
     let mut response = match into_http_response(
@@ -1225,7 +1232,7 @@ async fn handle_llm_request(
     // this server emits always overrides an upstream echo of the same name.
     forward_upstream_headers(response.headers_mut(), &upstream_headers);
     if let Some(provider_model) = provider_model.as_ref() {
-        attach_routing_headers(&mut response, provider_model);
+        attach_routing_headers(&mut response, provider_model, decision_id.as_deref());
     }
     response
 }
@@ -1344,8 +1351,11 @@ fn metadata_from_headers(headers: HeaderMap) -> Metadata {
     metadata
 }
 
-fn attach_routing_headers(response: &mut Response, served_model: &str) {
+fn attach_routing_headers(response: &mut Response, served_model: &str, decision_id: Option<&str>) {
     insert_routing_header(response, HEADER_SELECTED_MODEL, served_model);
+    if let Some(decision_id) = decision_id {
+        insert_routing_header(response, HEADER_DECISION_ID, decision_id);
+    }
 }
 
 fn insert_routing_header(response: &mut Response, name: &'static str, value: &str) {

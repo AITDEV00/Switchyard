@@ -338,6 +338,89 @@ fn tool_semantics_error(message: String) -> LibsyError {
 
 // ─── output type ─────────────────────────────────────────────────────────────
 
+/// Maximum failing-test identifiers retained from one verification run.
+pub const MAX_FAILING_SET_IDS: usize = 32;
+/// Maximum characters retained per failing-test identifier.
+pub const MAX_FAILING_SET_ID_CHARS: usize = 160;
+
+/// Failing tests reported by the latest verification command.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum FailingSet {
+    /// Failure identities could not be determined confidently.
+    #[default]
+    Unknown,
+    /// The latest verification succeeded with no failing tests.
+    Empty,
+    /// The latest verification failed and reported these test identifiers, sorted and unique.
+    Known(Vec<String>),
+}
+
+impl FailingSet {
+    /// Number of failing tests when the set is known.
+    pub fn count(&self) -> Option<usize> {
+        match self {
+            Self::Unknown => None,
+            Self::Empty => Some(0),
+            Self::Known(ids) => Some(ids.len()),
+        }
+    }
+
+    /// Test identifiers when the set is known.
+    pub fn ids(&self) -> &[String] {
+        match self {
+            Self::Unknown | Self::Empty => &[],
+            Self::Known(ids) => ids,
+        }
+    }
+
+    /// Whether the set is known to be empty.
+    pub fn is_empty_known(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+/// Failing tests fixed and newly broken between two verification runs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FailingSetDelta {
+    /// Tests that failed previously and now pass.
+    pub newly_passing: Vec<String>,
+    /// Tests that pass previously or were not failing before and now fail.
+    pub newly_failing: Vec<String>,
+}
+
+impl FailingSetDelta {
+    /// Whether the failing set contains only newly passing tests and no new failures.
+    pub fn is_clean_shrink(&self) -> bool {
+        !self.newly_passing.is_empty() && self.newly_failing.is_empty()
+    }
+}
+
+/// Computes the bounded delta between two known failing sets.
+pub fn failing_set_delta(previous: &FailingSet, current: &FailingSet) -> Option<FailingSetDelta> {
+    let previous_ids = match previous {
+        FailingSet::Unknown => return None,
+        FailingSet::Empty => &[][..],
+        FailingSet::Known(ids) => ids.as_slice(),
+    };
+    let current_ids = match current {
+        FailingSet::Unknown => return None,
+        FailingSet::Empty => &[][..],
+        FailingSet::Known(ids) => ids.as_slice(),
+    };
+    Some(FailingSetDelta {
+        newly_passing: previous_ids
+            .iter()
+            .filter(|id| !current_ids.contains(id))
+            .cloned()
+            .collect(),
+        newly_failing: current_ids
+            .iter()
+            .filter(|id| !previous_ids.contains(id))
+            .cloned()
+            .collect(),
+    })
+}
+
 /// Tool-execution signals extracted from a normalized [`Request`].
 ///
 /// A request-side processor stores these signals in [`State`](crate::State) for
@@ -415,6 +498,10 @@ pub struct ToolSignals {
     pub edits_since_verification: bool,
     /// The latest verification attempt after the most recent edit failed.
     pub verification_failed: bool,
+    /// Failing tests reported by the latest verification attempt.
+    pub failing_set: FailingSet,
+    /// Failing tests reported by the verification attempt before the latest one.
+    pub previous_failing_set: FailingSet,
 }
 
 impl ToolSignals {
@@ -1439,6 +1526,8 @@ fn extract_tool_signals_with_window_and_semantics(
     signal.same_file_churn = trajectory.same_file_churn;
     signal.edits_since_verification = trajectory.edits_since_verification;
     signal.verification_failed = trajectory.verification_failed;
+    signal.failing_set = trajectory.failing_set;
+    signal.previous_failing_set = trajectory.previous_failing_set;
     signal
 }
 
@@ -1451,6 +1540,8 @@ struct TrajectorySignals {
     same_file_churn: bool,
     edits_since_verification: bool,
     verification_failed: bool,
+    failing_set: FailingSet,
+    previous_failing_set: FailingSet,
 }
 
 struct TrajectoryStep {
@@ -1463,6 +1554,7 @@ struct TrajectoryStep {
     verification: bool,
     verification_key: Option<String>,
     verification_outcome: Option<bool>,
+    failing_set: FailingSet,
 }
 
 struct PendingTrajectoryCall {
@@ -1559,6 +1651,15 @@ fn extract_trajectory_signals(
                     let verification_outcome = verification
                         .then(|| verification_outcome(&text, is_error))
                         .flatten();
+                    let failing_set = if verification {
+                        match verification_outcome {
+                            Some(true) => FailingSet::Empty,
+                            Some(false) => parse_failing_set(&text),
+                            None => FailingSet::Unknown,
+                        }
+                    } else {
+                        FailingSet::Unknown
+                    };
                     steps.push(TrajectoryStep {
                         round: info.round,
                         signature: info.signature,
@@ -1569,6 +1670,7 @@ fn extract_trajectory_signals(
                         verification,
                         verification_key,
                         verification_outcome,
+                        failing_set,
                     });
                 }
                 _ => {}
@@ -1578,6 +1680,8 @@ fn extract_trajectory_signals(
 
     let mut last_mutation: Option<usize> = None;
     let mut last_green: Option<usize> = None;
+    let mut failing_set = FailingSet::Unknown;
+    let mut previous_failing_set = FailingSet::Unknown;
     let mut per_command: std::collections::BTreeMap<&str, (Option<usize>, Option<usize>)> =
         std::collections::BTreeMap::new();
     for (index, step) in steps.iter().enumerate() {
@@ -1589,6 +1693,10 @@ fn extract_trajectory_signals(
                 Some(true) => last_green = Some(index),
                 Some(false) => {}
                 None => {}
+            }
+            if step.verification_outcome.is_some() {
+                previous_failing_set =
+                    std::mem::replace(&mut failing_set, step.failing_set.clone());
             }
             if let Some(key) = step.verification_key.as_deref() {
                 let entry = per_command.entry(key).or_insert((None, None));
@@ -1688,6 +1796,8 @@ fn extract_trajectory_signals(
         same_file_churn,
         edits_since_verification,
         verification_failed,
+        failing_set,
+        previous_failing_set,
     }
 }
 
@@ -1966,6 +2076,56 @@ fn verification_outcome(text: &str, is_error: bool) -> Option<bool> {
     passed.then_some(true)
 }
 
+fn bounded_failing_id(raw: &str) -> Option<String> {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(normalized.chars().take(MAX_FAILING_SET_ID_CHARS).collect())
+}
+
+fn failing_set_candidate(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("FAILED ") {
+        return rest.split(" - ").next();
+    }
+    if let Some(rest) = trimmed.strip_prefix("test ") {
+        return rest.strip_suffix("... FAILED").map(str::trim_end);
+    }
+    if let Some(rest) = trimmed.strip_prefix("--- FAIL: ") {
+        return rest.split_whitespace().next();
+    }
+    if let Some(rest) = trimmed.strip_prefix("FAIL: ") {
+        return rest.split(" (").next();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix('✕')
+        .or_else(|| trimmed.strip_prefix('✗'))
+        .or_else(|| trimmed.strip_prefix('×'))
+    {
+        return Some(rest.trim());
+    }
+    trimmed.strip_prefix("FAIL ").map(str::trim)
+}
+
+fn parse_failing_set(text: &str) -> FailingSet {
+    if text.trim().is_empty() || truncated_output(text) {
+        return FailingSet::Unknown;
+    }
+    let mut ids = text
+        .lines()
+        .filter_map(failing_set_candidate)
+        .filter_map(bounded_failing_id)
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() || ids.len() > MAX_FAILING_SET_IDS {
+        FailingSet::Unknown
+    } else {
+        FailingSet::Known(ids)
+    }
+}
+
 /// The tool part of an `mcp__<server>__<tool>` name, the form Claude Code uses
 /// for MCP tools. The server name is assumed not to contain `__`; the tool name
 /// may.
@@ -2136,6 +2296,8 @@ fn build_signal(
         same_file_churn: false,
         edits_since_verification: false,
         verification_failed: false,
+        failing_set: FailingSet::Unknown,
+        previous_failing_set: FailingSet::Unknown,
     }
 }
 
@@ -4372,5 +4534,59 @@ mod tests {
             "failed test remains failed after a different command passes"
         );
         assert!(signals.edits_since_verification);
+    }
+
+    #[test]
+    fn failing_set_extracts_pytest_and_cargo_failures() {
+        let pytest = "FAILED tests/test_a.py::test_one - AssertionError\nFAILED tests/test_b.py::test_two - AssertionError\n3 failed, 2 passed";
+        assert_eq!(
+            parse_failing_set(pytest),
+            FailingSet::Known(vec![
+                "tests/test_a.py::test_one".into(),
+                "tests/test_b.py::test_two".into()
+            ])
+        );
+        let cargo = "test alpha ... ok\ntest beta ... FAILED\ntest gamma ... FAILED";
+        assert_eq!(
+            parse_failing_set(cargo),
+            FailingSet::Known(vec!["beta".into(), "gamma".into()])
+        );
+        assert_eq!(parse_failing_set("1 failed"), FailingSet::Unknown);
+        assert_eq!(
+            parse_failing_set("FAILED tests/test_a.py::test_one - x\noutput truncated"),
+            FailingSet::Unknown
+        );
+    }
+
+    #[test]
+    fn failing_set_tracks_shrink_between_verification_runs() {
+        let mut messages = vec![Message::text(Role::User, "fix tests")];
+        messages.push(call_message("test_1", "Bash", json!({"command": "pytest"})));
+        messages.push(result_message(
+            "test_1",
+            "FAILED tests/test_a.py::test_one - AssertionError\nFAILED tests/test_b.py::test_two - AssertionError",
+        ));
+        messages.push(call_message("test_2", "Bash", json!({"command": "pytest"})));
+        messages.push(result_message(
+            "test_2",
+            "FAILED tests/test_b.py::test_two - AssertionError",
+        ));
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(signals.verification_failed);
+        assert_eq!(
+            signals.previous_failing_set,
+            FailingSet::Known(vec![
+                "tests/test_a.py::test_one".into(),
+                "tests/test_b.py::test_two".into()
+            ])
+        );
+        assert_eq!(
+            signals.failing_set,
+            FailingSet::Known(vec!["tests/test_b.py::test_two".into()])
+        );
+        let delta = failing_set_delta(&signals.previous_failing_set, &signals.failing_set)
+            .expect("two known sets");
+        assert!(delta.is_clean_shrink());
+        assert_eq!(delta.newly_passing, vec!["tests/test_a.py::test_one"]);
     }
 }

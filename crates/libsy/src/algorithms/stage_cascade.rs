@@ -40,7 +40,17 @@ use super::fall_through::FallThrough;
 use super::stage::StageRouterConfig;
 use crate::Result;
 use crate::core::algorithm::{Algorithm, Driver, RoutingOutcome};
+use crate::core::state::{State, StateValue};
 use plan::{MAX_TIERS, StageCascadePlan, StageTierPlan};
+pub use tiers::DECISION_ID_STATE_KEY;
+
+/// Returns the routing decision identifier recorded by the stage cascade, when present.
+pub fn decision_id(state: &State) -> Option<&str> {
+    match state.extra.get(DECISION_ID_STATE_KEY) {
+        Some(StateValue::String(id)) => Some(id.as_str()),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests;

@@ -12,6 +12,7 @@ use sha2::Sha256;
 use switchyard_protocol::Request;
 
 use super::ledger::OutcomeClass;
+use crate::algorithms::util::tool_signals::FailingSet;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -42,6 +43,7 @@ pub struct DecisionObservation<'a> {
     pub action: &'a str,
     pub reversals: u32,
     pub pinned: bool,
+    pub failing_set: &'a FailingSet,
 }
 
 #[derive(Debug)]
@@ -144,6 +146,7 @@ impl ObservationEmitter {
             "action": observation.action,
             "reversals": observation.reversals,
             "pinned": observation.pinned,
+            "failing_set": self.failing_set_summary(observation.failing_set),
             "capacity_header_present": capacity_header_present,
             "judge_called": observation.source == "llm_classifier",
             "refs": {
@@ -178,6 +181,7 @@ impl ObservationEmitter {
             "policy_mode": event["policy_mode"],
             "policy_fingerprint": event["policy_fingerprint"],
             "refs": event["refs"],
+            "failing_set": event["failing_set"],
             "timestamp_ms": event["timestamp_ms"],
         })
         .to_string()
@@ -213,6 +217,7 @@ impl ObservationEmitter {
             "policy_mode": context["policy_mode"],
             "policy_fingerprint": context["policy_fingerprint"],
             "refs": context["refs"],
+            "failing_set": context["failing_set"],
             "decision_timestamp_ms": context["timestamp_ms"],
             "final_reply": final_reply,
             "outcome_class": format!("{outcome:?}"),
@@ -265,6 +270,26 @@ impl ObservationEmitter {
             hex::encode(mac.finalize().into_bytes())
         )
     }
+
+    fn failing_set_summary(&self, failing_set: &FailingSet) -> serde_json::Value {
+        match failing_set {
+            FailingSet::Unknown => serde_json::json!({
+                "known": false,
+                "count": serde_json::Value::Null,
+                "digest": serde_json::Value::Null,
+            }),
+            FailingSet::Empty => serde_json::json!({
+                "known": true,
+                "count": 0,
+                "digest": serde_json::Value::Null,
+            }),
+            FailingSet::Known(ids) => serde_json::json!({
+                "known": true,
+                "count": ids.len(),
+                "digest": self.reference("failing_set", &ids.join("\u{1f}")),
+            }),
+        }
+    }
 }
 
 fn system_time_ms() -> u64 {
@@ -289,6 +314,7 @@ mod tests {
     }
 
     fn observation<'a>() -> DecisionObservation<'a> {
+        static UNKNOWN_FAILING_SET: FailingSet = FailingSet::Unknown;
         DecisionObservation {
             decision_id: "decision-test",
             plan_fingerprint: "plan-1",
@@ -311,6 +337,7 @@ mod tests {
             action: "served",
             reversals: 0,
             pinned: false,
+            failing_set: &UNKNOWN_FAILING_SET,
         }
     }
 

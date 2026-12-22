@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use switchyard_libsy::{
     Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
-    RoutingOutcome, RuntimeModels, drive, prepend_system_prompt,
+    RoutingOutcome, RuntimeModels, drive, prepend_system_prompt, stage_cascade_decision_id,
 };
 use switchyard_protocol::{
     AggLlmResponse, LlmClientError, LlmResponse, LlmResponseChunk, LlmResponseStream, Message,
@@ -83,6 +83,7 @@ pub async fn run(
         .and_then(Response::served_model);
     emit_routing_observations(&observer, &routing_observations, answered_model);
     let outcome = outcome?;
+    let cascade_decision_id = stage_cascade_decision_id(&outcome.state).map(str::to_string);
     let overhead = run_started.elapsed();
     metrics::record_routing_overhead(&algorithm_name, overhead);
 
@@ -138,6 +139,14 @@ pub async fn run(
         && let Some(session) = session_id(&outcome.request)
     {
         response = report_answer(algorithm, session, response).await;
+    }
+    if let Some(decision_id) = cascade_decision_id {
+        response
+            .metadata
+            .get_or_insert_default()
+            .extra_metadata
+            .get_or_insert_default()
+            .insert("decision_id".to_string(), decision_id);
     }
     Ok((selected_model_id, response))
 }
