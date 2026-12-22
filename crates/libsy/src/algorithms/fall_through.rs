@@ -319,13 +319,19 @@ fn remove_inactive_sessions(states: &SessionStates, now: Instant, ttl: Duration)
     });
 }
 
-/// Returns the retained-state key for a request, scoped by trusted caller identity when present.
+/// Returns the retained-state key for a request, scoped by trusted caller identity and task.
 pub fn session_key(request: &Request) -> Option<String> {
     let metadata = request.metadata.as_ref()?;
     let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
+    let task = metadata.task_id.as_deref().unwrap_or("");
+    let key = if task.is_empty() {
+        session.to_string()
+    } else {
+        format!("{session}\u{1f}{task}")
+    };
     match caller_scope(request) {
-        Some(scope) => Some(format!("{scope}:{session}")),
-        None => Some(session.to_string()),
+        Some(scope) => Some(format!("{scope}:{key}")),
+        None => Some(key),
     }
 }
 
@@ -1036,6 +1042,62 @@ mod tests {
         let (b_first, _) = run_request(&router, scoped_request("bob"), echo()).await?;
         assert_eq!(
             (a_first.as_str(), a_second.as_str(), b_first.as_str()),
+            ("weak", "strong", "weak")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_id_starts_a_fresh_retained_state() -> Result<()> {
+        struct TurnCounting;
+        #[async_trait]
+        impl Processor for TurnCounting {
+            async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
+                if let Event::Request { .. } = event {
+                    let next = match state.extra.get("count") {
+                        Some(crate::StateValue::Count(count)) => count + 1,
+                        _ => 1,
+                    };
+                    state
+                        .extra
+                        .insert("count".to_string(), crate::StateValue::Count(next));
+                }
+                Ok(())
+            }
+        }
+        struct Threshold;
+        #[async_trait]
+        impl Classifier for Threshold {
+            async fn score(
+                &self,
+                state: &mut State,
+                _request: &mut Request,
+                _driver: &Driver,
+            ) -> Result<(Classification, Option<Response>)> {
+                let target = if matches!(state.extra.get("count"), Some(crate::StateValue::Count(n)) if *n >= 2)
+                {
+                    "strong"
+                } else {
+                    "weak"
+                };
+                Ok((Classification::Scores(vec![score(target, 1.0)]), None))
+            }
+        }
+        let router = Arc::new(
+            FallThrough::new_with_state()
+                .with_processor(Arc::new(TurnCounting))
+                .with_classifier(Arc::new(Threshold)),
+        );
+        let task_request = |task: &str| {
+            let mut request = request();
+            request.metadata.as_mut().unwrap().task_id = Some(task.to_string());
+            request
+        };
+        let (first, _) = run_request(&router, task_request("task-1"), echo()).await?;
+        let (second, _) = run_request(&router, task_request("task-1"), echo()).await?;
+        let (other, _) = run_request(&router, task_request("task-2"), echo()).await?;
+        assert_eq!(
+            (first.as_str(), second.as_str(), other.as_str()),
             ("weak", "strong", "weak")
         );
         Ok(())
