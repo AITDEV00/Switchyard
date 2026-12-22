@@ -4613,6 +4613,7 @@ description = "not a tier""#,
                                         probabilities: None,
                                     },
                                     provider_confidence: None,
+                                    citations: None,
                                 },
                             )]
                             .into_iter()
@@ -4754,6 +4755,76 @@ instructions = "pick a tier"
             "[routes.auto.policy]\nmin_recovery_streak = 0\n\n[routes.auto.classifier]",
         );
         assert!(runner_from_toml(&invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage_cascade_routes_parse_shadow_policy_with_validation() -> RunnerResult<()> {
+        let shadow_block = r#"
+[routes.cascade.policy]
+mode = "shadow"
+
+[routes.cascade.policy.shadow]
+sample_rate = 0.5
+max_concurrency = 4
+max_queue_depth = 16
+timeout_ms = 5000
+max_response_bytes = 65536
+max_retries = 1
+capture_response_body = true
+max_capture_bytes = 512
+forward_headers = ["x-trace-allowed"]
+
+"#;
+        let config = STAGE_CASCADE_CONFIG.replace(
+            "[routes.cascade.classifier]",
+            &format!("{shadow_block}[routes.cascade.classifier]"),
+        );
+        runner_from_toml(&config)?;
+
+        let tiers_shadow = r#"
+[routes.auto.policy]
+mode = "shadow"
+
+[routes.auto.policy.shadow]
+sample_rate = 0.5
+max_concurrency = 4
+max_queue_depth = 16
+timeout_ms = 5000
+max_response_bytes = 65536
+max_retries = 1
+capture_response_body = true
+max_capture_bytes = 512
+forward_headers = ["x-trace-allowed"]
+
+"#;
+        let tiers_config = STAGE_CASCADE_TIERS_CONFIG.replace(
+            "[routes.auto.classifier]",
+            &format!("{tiers_shadow}[routes.auto.classifier]"),
+        );
+        runner_from_toml(&tiers_config)?;
+
+        for invalid_shadow in [
+            "sample_rate = 1.5",
+            "max_concurrency = 0",
+            "max_queue_depth = 2048",
+            "timeout_ms = 0",
+            "max_response_bytes = 0",
+            "max_retries = 4",
+            "max_capture_bytes = 0",
+            "forward_headers = [\"Authorization\"]",
+        ] {
+            let invalid = STAGE_CASCADE_CONFIG.replace(
+                "[routes.cascade.classifier]",
+                &format!(
+                    "[routes.cascade.policy]\nmode = \"shadow\"\n\n[routes.cascade.policy.shadow]\n{invalid_shadow}\n\n[routes.cascade.classifier]"
+                ),
+            );
+            assert!(
+                runner_from_toml(&invalid).is_err(),
+                "shadow setting {invalid_shadow} should be rejected"
+            );
+        }
         Ok(())
     }
 }

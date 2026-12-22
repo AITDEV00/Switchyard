@@ -11,9 +11,9 @@ use reqwest::{Url, header::HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
-    BooleanEstimate, DecisionAnswer, DecisionKind, DecisionRequest, DecisionResponse,
-    DecisionValue, ModelId, Probability, ProviderConfidence, RoutedDecisionClient, ScoreValue,
-    Usage,
+    BooleanEstimate, DecisionAnswer, DecisionCitation, DecisionKind, DecisionRequest,
+    DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
+    RoutedDecisionClient, ScoreValue, Usage,
 };
 
 use crate::client::convert_reqwest_error;
@@ -157,6 +157,7 @@ impl RoutedDecisionClient for SystemOneClient {
                     DecisionAnswer {
                         value,
                         provider_confidence: answer.confidence,
+                        citations: answer.citations,
                     },
                 ))
             })
@@ -234,6 +235,8 @@ struct WireAnswer {
     #[serde(flatten)]
     value: WireValue,
     confidence: Option<ProviderConfidence>,
+    #[serde(default)]
+    citations: Option<Vec<DecisionCitation>>,
 }
 
 #[derive(Deserialize)]

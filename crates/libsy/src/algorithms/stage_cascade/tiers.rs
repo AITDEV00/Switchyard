@@ -12,6 +12,7 @@ use super::observe::{DecisionObservation, ObservationEmitter};
 use super::plan::{
     StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageTierPlan,
 };
+use super::shadow::{SHADOW_PROPOSAL_STATE_KEY, ShadowProposal};
 use crate::algorithms::fall_through::FallThrough;
 use crate::algorithms::llm_class::{LlmClassifierConfig, LlmTaskClassifier};
 use crate::algorithms::stage::StageRouterConfig;
@@ -214,6 +215,45 @@ impl TierStageClassifier {
             state
                 .extra
                 .insert(key, StateValue::Count(self.capable_hold_turns as u32));
+        }
+    }
+
+    fn record_shadow_proposal(
+        &self,
+        state: &mut State,
+        decision_id: &str,
+        served: &StageTierPlan,
+        proposed: Option<&str>,
+    ) {
+        let proposal = if self.policy.mode == StageCascadePolicyMode::Shadow {
+            proposed
+                .filter(|id| *id != served.id)
+                .and_then(|id| self.plan.tier(id))
+                .and_then(|proposed| {
+                    ShadowProposal {
+                        decision_id: decision_id.to_string(),
+                        plan_fingerprint: self.plan.fingerprint.clone(),
+                        policy_fingerprint: self.policy.fingerprint(),
+                        primary_tier: served.id.clone(),
+                        primary_category: served.category.as_str().to_string(),
+                        proposed_tier: proposed.id.clone(),
+                        proposed_category: proposed.category.as_str().to_string(),
+                    }
+                    .encode()
+                })
+        } else {
+            None
+        };
+        match proposal {
+            Some(encoded) => {
+                state.extra.insert(
+                    SHADOW_PROPOSAL_STATE_KEY.to_string(),
+                    StateValue::String(encoded),
+                );
+            }
+            None => {
+                state.extra.remove(SHADOW_PROPOSAL_STATE_KEY);
+            }
         }
     }
 
@@ -477,6 +517,13 @@ impl Processor for TierStageClassifier {
                 DECISION_ID_STATE_KEY.to_string(),
                 StateValue::String(decision_id.clone()),
             );
+            let proposed = state
+                .extra
+                .get(PROPOSED_TIER_KEY)
+                .and_then(|value| match value {
+                    StateValue::String(tier) => Some(tier.clone()),
+                    _ => None,
+                });
             if let Some(observer) = &self.observer {
                 let source = state
                     .extra
@@ -498,13 +545,6 @@ impl Processor for TierStageClassifier {
                     .into_iter()
                     .map(|tier| tier.id.as_str())
                     .collect::<Vec<_>>();
-                let proposed = state
-                    .extra
-                    .get(PROPOSED_TIER_KEY)
-                    .and_then(|value| match value {
-                        StateValue::String(tier) => Some(tier.clone()),
-                        _ => None,
-                    });
                 let action = if source == "policy_observed" {
                     "observed"
                 } else if source == "switch_budget_denied" {
@@ -537,7 +577,6 @@ impl Processor for TierStageClassifier {
                     failing_set: &observation.failing_set,
                 };
                 observer.emit_decision(request, &decision_observation);
-                state.extra.remove(PROPOSED_TIER_KEY);
                 state.extra.insert(
                     LAST_DECISION_CONTEXT_KEY.to_string(),
                     StateValue::String(observer.decision_context(request, &decision_observation)),
@@ -547,6 +586,8 @@ impl Processor for TierStageClassifier {
                     StateValue::Bool(false),
                 );
             }
+            self.record_shadow_proposal(state, &decision_id, tier, proposed.as_deref());
+            state.extra.remove(PROPOSED_TIER_KEY);
             let previous = state
                 .extra
                 .insert(
@@ -682,6 +723,8 @@ impl Classifier for TierFallOpen {
 struct JudgeStamp {
     inner: Arc<dyn Classifier>,
     judge: Option<switchyard_protocol::ModelId>,
+    plan: Arc<StageCascadePlan>,
+    policy_mode: StageCascadePolicyMode,
 }
 
 #[async_trait]
@@ -697,8 +740,46 @@ impl Classifier for JudgeStamp {
             .as_ref()
             .map(|judge| driver.for_judge(judge.clone()));
         let driver = scoped.as_ref().unwrap_or(driver);
-        let (classification, served) = self.inner.score(state, request, driver).await?;
+        let (mut classification, served) = self.inner.score(state, request, driver).await?;
         if let Some(winner) = classification.argmax(false)? {
+            let winner_tier = winner
+                .category
+                .as_ref()
+                .and_then(|category| self.plan.tier_for_category(category).cloned());
+            if self.policy_mode != StageCascadePolicyMode::Enforce
+                && served.is_none()
+                && let Some(winner_tier) = winner_tier
+            {
+                let current = state
+                    .extra
+                    .get(CURRENT_TIER_KEY)
+                    .and_then(|value| match value {
+                        StateValue::String(id) => self.plan.tier(id).cloned(),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| self.plan.default_tier().clone());
+                if current.id != winner_tier.id {
+                    state.extra.insert(
+                        PROPOSED_TIER_KEY.to_string(),
+                        StateValue::String(winner_tier.id.clone()),
+                    );
+                    let target = driver.first_model_for(&current.category)?.clone();
+                    record_routing_decision(
+                        DecisionSource::PolicyObserved,
+                        driver.provider_model(&target),
+                    );
+                    classification = Classification::Scores(vec![Score {
+                        target,
+                        confidence: winner.confidence,
+                        category: Some(current.category.clone()),
+                    }]);
+                    state.extra.insert(
+                        SOURCE_KEY.to_string(),
+                        StateValue::String(DecisionSource::PolicyObserved.as_str().to_string()),
+                    );
+                    return Ok((classification, served));
+                }
+            }
             state.extra.insert(
                 SOURCE_KEY.to_string(),
                 StateValue::String("llm_classifier".to_string()),
@@ -713,7 +794,10 @@ impl Classifier for JudgeStamp {
     }
 }
 
-pub(crate) fn build_tiered_route(config: StageRouterConfig) -> Result<FallThrough> {
+pub(crate) fn build_tiered_route(
+    config: StageRouterConfig,
+    observer: Option<Arc<ObservationEmitter>>,
+) -> Result<FallThrough> {
     let plan = config
         .route_plan
         .clone()
@@ -743,7 +827,7 @@ pub(crate) fn build_tiered_route(config: StageRouterConfig) -> Result<FallThroug
             .unwrap_or(crate::algorithms::util::tool_signals::DEFAULT_RECENT_WINDOW),
         tool_semantics: config.tool_semantics,
     };
-    let observer = ObservationEmitter::from_env();
+    let policy_mode = config.policy.mode;
     let classifier = Arc::new(TierStageClassifier::new(
         Arc::new(plan.clone()),
         config.mode,
@@ -767,6 +851,8 @@ pub(crate) fn build_tiered_route(config: StageRouterConfig) -> Result<FallThroug
         route = route.with_classifier(Arc::new(JudgeStamp {
             inner: Arc::new(inner),
             judge: fallback.target,
+            plan: Arc::new(plan.clone()),
+            policy_mode,
         }));
     }
     route = route.with_classifier(Arc::new(TierFallOpen {

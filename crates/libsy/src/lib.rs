@@ -32,8 +32,14 @@ pub use algorithms::passthrough::Passthrough;
 pub use algorithms::rand::{Random, RandomClassifier};
 pub use algorithms::stage::{LlmFallback, StageRouter, StageRouterConfig};
 pub use algorithms::stage_cascade::eligibility::TierCapabilities;
+pub use algorithms::stage_cascade::observe::ObservationEmitter;
 pub use algorithms::stage_cascade::plan::{
-    StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageTierPlan,
+    StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageCascadeShadowConfig,
+    StageTierPlan,
+};
+pub use algorithms::stage_cascade::shadow::{
+    SHADOW_PROPOSAL_STATE_KEY, ShadowOutcome, ShadowOutcomeClass, ShadowProposal,
+    is_shadow_credential_header, shadow_proposal,
 };
 pub use algorithms::stage_cascade::{StageCascade, decision_id as stage_cascade_decision_id};
 pub use algorithms::stage_review::{StageReview, StageReviewConfig};

@@ -1731,6 +1731,7 @@ mod tests {
                             DecisionAnswer {
                                 value,
                                 provider_confidence: Some(ProviderConfidence(0.99)),
+                                citations: None,
                             },
                         )])
                     };
@@ -1816,6 +1817,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_judge_records_and_validates_citations() -> Result<()> {
+        use crate::{Call, RuntimeModels, drive};
+        use std::collections::BTreeMap;
+        use switchyard_protocol::{
+            DecisionAnswer, DecisionCitation, DecisionResponse, DecisionValue,
+        };
+
+        let citations = vec![DecisionCitation::Message {
+            index: 0,
+            block: Some(0),
+            reason_code: Some("task".into()),
+        }];
+        for (expected_citations, valid) in [
+            (Some(citations.clone()), true),
+            (
+                Some(vec![DecisionCitation::Evidence {
+                    id: "missing".into(),
+                    reason_code: None,
+                }]),
+                false,
+            ),
+        ] {
+            let router: Arc<dyn Algorithm> =
+                Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Direct {
+                    default_target: Category::Efficient,
+                    config: DirectClassifierConfig {
+                        options: vec![Category::Efficient, Category::Capable],
+                        fail_open: false,
+                        classify_trigger: ClassifyTrigger::EveryRequest,
+                        message_hash_fallback: false,
+                        recent_turn_window: None,
+                    },
+                })?);
+            let serve = |call| {
+                let citations = expected_citations.clone();
+                async move {
+                    let Call::Decision(call) = call else {
+                        panic!("judge must use the decision step")
+                    };
+                    let answer = DecisionAnswer {
+                        value: DecisionValue::Choice {
+                            selected: "capable".into(),
+                            probabilities: None,
+                        },
+                        provider_confidence: None,
+                        citations,
+                    };
+                    call.respond(std::future::ready(Ok(DecisionResponse {
+                        id: None,
+                        model: None,
+                        answers: BTreeMap::from([("route".into(), answer)]),
+                        usage: Default::default(),
+                    })))
+                    .await
+                }
+            };
+            let models = Arc::new(RuntimeModels::new(runtime_models()));
+            let result = drive(router, classify_request(), models, &serve).await;
+            if !valid {
+                assert!(matches!(
+                    result,
+                    Err(LibsyError::InvalidDecision { target, .. }) if target == "judge"
+                ));
+                continue;
+            }
+            let outcome = result?;
+            assert_eq!(outcome.selected_model_id()?.as_str(), "capable");
+            let evidence = outcome
+                .metadata
+                .expect("routing metadata")
+                .evidence
+                .expect("routing evidence");
+            assert_eq!(evidence["source"], "decision_classifier");
+            assert_eq!(evidence["verdict"], "direct");
+            assert_eq!(evidence["selected"], "capable");
+            assert_eq!(evidence["citations"], serde_json::json!(expected_citations));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn direct_judge_falls_back_to_the_default_target() -> Result<()> {
         use crate::{Call, RuntimeModels, drive};
         use std::collections::BTreeMap;
@@ -1854,6 +1936,7 @@ mod tests {
                                     probabilities: None,
                                 },
                                 provider_confidence: None,
+                                citations: None,
                             },
                         )]),
                         usage: Default::default(),
@@ -2614,6 +2697,220 @@ mod tests {
 
         assert!(verdict.is_valid());
         assert!((0.0..=1.0).contains(&verdict.p_solve));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decision_judge_records_and_validates_cited_evidence() -> Result<()> {
+        use crate::{Call, RuntimeModels, drive};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use switchyard_protocol::{
+            DecisionAnswer, DecisionCitation, DecisionResponse, DecisionValue,
+            MAX_DECISION_CITATION_CODE_BYTES, MAX_DECISION_CITATION_ID_BYTES,
+            MAX_DECISION_CITATIONS, Probability, ProviderConfidence,
+        };
+
+        let mut request = classify_session_request();
+        request.llm_request.messages.push(Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: "call_0".into(),
+                name: "Bash".into(),
+                arguments: json!({"command": "cargo test"}),
+            })],
+        ));
+        request.llm_request.messages.push(Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult(ToolResult {
+                tool_call_id: "call_0".into(),
+                content: vec![ContentBlock::Text {
+                    text: "test failed".into(),
+                }],
+                is_error: Some(true),
+            })],
+        ));
+
+        let valid_citations = Some(vec![
+            DecisionCitation::Message {
+                index: 0,
+                block: Some(0),
+                reason_code: Some("task".into()),
+            },
+            DecisionCitation::Message {
+                index: 1,
+                block: None,
+                reason_code: None,
+            },
+            DecisionCitation::Evidence {
+                id: "call_0".into(),
+                reason_code: Some("tool_failure".into()),
+            },
+        ]);
+        let cases = vec![
+            ("valid citations", valid_citations.clone(), true),
+            ("missing citations", None, true),
+            (
+                "message index out of range",
+                Some(vec![DecisionCitation::Message {
+                    index: 3,
+                    block: None,
+                    reason_code: None,
+                }]),
+                false,
+            ),
+            (
+                "message block out of range",
+                Some(vec![DecisionCitation::Message {
+                    index: 0,
+                    block: Some(1),
+                    reason_code: None,
+                }]),
+                false,
+            ),
+            (
+                "unknown evidence id",
+                Some(vec![DecisionCitation::Evidence {
+                    id: "call_missing".into(),
+                    reason_code: None,
+                }]),
+                false,
+            ),
+            (
+                "malformed reason code",
+                Some(vec![DecisionCitation::Message {
+                    index: 0,
+                    block: None,
+                    reason_code: Some("not a bounded code".into()),
+                }]),
+                false,
+            ),
+            (
+                "malformed evidence id",
+                Some(vec![DecisionCitation::Evidence {
+                    id: "call\n0".into(),
+                    reason_code: None,
+                }]),
+                false,
+            ),
+            (
+                "too many citations",
+                Some(vec![
+                    DecisionCitation::Message {
+                        index: 0,
+                        block: None,
+                        reason_code: None,
+                    };
+                    MAX_DECISION_CITATIONS + 1
+                ]),
+                false,
+            ),
+            (
+                "oversized evidence id",
+                Some(vec![DecisionCitation::Evidence {
+                    id: "x".repeat(MAX_DECISION_CITATION_ID_BYTES + 1),
+                    reason_code: None,
+                }]),
+                false,
+            ),
+            (
+                "oversized reason code",
+                Some(vec![DecisionCitation::Message {
+                    index: 0,
+                    block: None,
+                    reason_code: Some("x".repeat(MAX_DECISION_CITATION_CODE_BYTES + 1)),
+                }]),
+                false,
+            ),
+        ];
+
+        for (name, citations, valid) in cases {
+            let router: Arc<dyn Algorithm> =
+                Arc::new(LlmTaskClassifier::new(LlmClassifierConfig::Capability {
+                    config: TaskClassifierConfig {
+                        judge: CapabilityJudgeConfig::Decision(DecisionJudgeConfig {
+                            cutoff: Some(0.4),
+                            ..DecisionJudgeConfig::default()
+                        }),
+                        fail_open: false,
+                        recent_turn_window: Some(10),
+                        classify_trigger: ClassifyTrigger::EveryRequest,
+                        ..TaskClassifierConfig::default()
+                    },
+                })?);
+            let calls = AtomicUsize::new(0);
+            let serve = |call| {
+                let answer_citations = citations.clone();
+                let calls = &calls;
+                async move {
+                    let Call::Decision(call) = call else {
+                        panic!("judge must use the decision step")
+                    };
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let answer = DecisionAnswer {
+                        value: DecisionValue::Choice {
+                            selected: "capable".into(),
+                            probabilities: Some(BTreeMap::from([
+                                ("capable".into(), Probability(0.9)),
+                                ("efficient".into(), Probability(0.1)),
+                            ])),
+                        },
+                        provider_confidence: Some(ProviderConfidence(0.95)),
+                        citations: answer_citations,
+                    };
+                    let model = call.model.clone();
+                    call.respond(std::future::ready(Ok(DecisionResponse {
+                        id: None,
+                        model: Some(model),
+                        answers: BTreeMap::from([("route".into(), answer)]),
+                        usage: Default::default(),
+                    })))
+                    .await
+                }
+            };
+            let models = Arc::new(RuntimeModels::new(runtime_models()));
+            let result = drive(router.clone(), request.clone(), models.clone(), &serve).await;
+            if !valid {
+                assert!(
+                    matches!(result, Err(LibsyError::InvalidDecision { target, .. }) if target == "judge"),
+                    "{name}: expected an invalid decision"
+                );
+                continue;
+            }
+            let outcome = result?;
+            assert_eq!(outcome.selected_model_id()?.as_str(), "capable", "{name}");
+            let metadata = outcome.metadata.expect("routing metadata");
+            assert_eq!(metadata.judgments.len(), 1, "{name}");
+            let evidence = metadata.evidence.expect("routing evidence");
+            assert_eq!(evidence["source"], "decision_classifier", "{name}");
+            assert_eq!(evidence["verdict"], "capable", "{name}");
+            assert_eq!(evidence["citations"], json!(citations), "{name}");
+            assert_eq!(
+                metadata.judgments[0]
+                    .evidence
+                    .as_ref()
+                    .expect("judgment evidence"),
+                &evidence,
+                "{name}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{name}");
+
+            let cached = drive(router, request.clone(), models, &serve).await?;
+            assert_eq!(cached.selected_model_id()?.as_str(), "capable", "{name}");
+            let cached_evidence = cached
+                .metadata
+                .expect("cached routing metadata")
+                .evidence
+                .expect("cached routing evidence");
+            assert_eq!(cached_evidence["source"], "decision_cache", "{name}");
+            assert_eq!(cached_evidence["citations"], json!(citations), "{name}");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "the cached verdict must carry its citations: {name}"
+            );
+        }
         Ok(())
     }
 

@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use switchyard_libsy::{
     Algorithm, AnswerSummary, Call, CallDecision, LibsyError, OutcomeMetadata, Result,
     RoutingOutcome, RuntimeModels, drive, fall_through_session_key, prepend_system_prompt,
-    stage_cascade_decision_id,
+    shadow_proposal as stage_shadow_proposal, stage_cascade_decision_id,
 };
 use switchyard_protocol::{
     AggLlmResponse, LlmClientError, LlmResponse, LlmResponseChunk, LlmResponseStream, Message,
@@ -39,6 +39,7 @@ use switchyard_protocol::{
 use switchyard_translation::prepare_request_for_target;
 
 use crate::observation::{ModelCallObservation, RunObservation, RunObserver};
+use crate::shadow::{ShadowDispatcher, ShadowRequestContext};
 use crate::{metrics, observability};
 
 /// Run one request to completion, serving every offloaded model call with `client`.
@@ -84,11 +85,17 @@ pub async fn run(
         .and_then(Response::served_model);
     emit_routing_observations(&observer, &routing_observations, answered_model);
     let outcome = outcome?;
+    let shadow_config = algorithm.shadow_config().cloned();
+    let shadow_observer = algorithm.observation_emitter();
+    let shadow_proposal = stage_shadow_proposal(&outcome.state);
+    let shadow_base_request =
+        (shadow_config.is_some() && shadow_proposal.is_some()).then(|| outcome.request.clone());
     let cascade_decision_id = stage_cascade_decision_id(&outcome.state).map(str::to_string);
     let overhead = run_started.elapsed();
     metrics::record_routing_overhead(&algorithm_name, overhead);
 
     let selected_model_id = outcome.selected_model_id()?.clone();
+    let primary_provider_model = clients.provider_model(&selected_model_id).clone();
     if let Some(observer) = &observer
         && let Some(metadata) = outcome.metadata
     {
@@ -148,6 +155,20 @@ pub async fn run(
             .extra_metadata
             .get_or_insert_default()
             .insert("decision_id".to_string(), decision_id);
+    }
+    if let (Some(config), Some(proposal), Some(base_request)) =
+        (shadow_config, shadow_proposal, shadow_base_request)
+    {
+        clients.shadow().submit(ShadowRequestContext {
+            config: &config,
+            proposal: &proposal,
+            base_request: &base_request,
+            primary_target: &selected_model_id,
+            primary_provider_model: &primary_provider_model,
+            models: &models,
+            clients: &clients,
+            observer: shadow_observer.as_ref(),
+        });
     }
     Ok((selected_model_id, response))
 }
@@ -763,6 +784,7 @@ struct ClientRouting {
     state_owners: Mutex<StateOwners>,
     /// Native Responses state only needs a routing pin when answer targets span clients.
     track_provider_state: bool,
+    shadow: ShadowDispatcher,
 }
 
 enum Routing {
@@ -846,6 +868,7 @@ impl ClientRouter {
                 routing_answer_target,
                 state_owners: Mutex::default(),
                 track_provider_state: spans_providers,
+                shadow: ShadowDispatcher::new(),
             }),
         }
     }
@@ -873,6 +896,7 @@ impl ClientRouter {
                 routing_answer_target: None,
                 state_owners: Mutex::default(),
                 track_provider_state: false,
+                shadow: ShadowDispatcher::new(),
             }),
         }
     }
@@ -888,7 +912,7 @@ impl ClientRouter {
     }
 
     /// Resolves a target for model telemetry, including calls that fail before a response.
-    fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
+    pub(crate) fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
         self.route(target)
             .map_or(target, |client| client.provider_model(target))
     }
@@ -911,6 +935,10 @@ impl ClientRouter {
                     })
             }
         }
+    }
+
+    pub(crate) fn shadow(&self) -> &ShadowDispatcher {
+        &self.inner.shadow
     }
 
     /// Resolve a decision target without falling back to an LLM client.
@@ -1144,7 +1172,11 @@ impl ClientRouter {
     }
 
     /// Prepare a completion candidate with its configured target prompt.
-    fn prepare_completion_request(&self, mut request: Request, target: &ModelId) -> Request {
+    pub(crate) fn prepare_completion_request(
+        &self,
+        mut request: Request,
+        target: &ModelId,
+    ) -> Request {
         prepare_request_for_target(&mut request.llm_request, target);
         if let Some(prompt) = self.inner.target_prompts.get(target) {
             prepend_system_prompt(&mut request.llm_request, prompt);

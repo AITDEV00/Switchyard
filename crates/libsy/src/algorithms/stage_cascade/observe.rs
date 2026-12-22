@@ -12,6 +12,7 @@ use sha2::Sha256;
 use switchyard_protocol::Request;
 
 use super::ledger::OutcomeClass;
+use super::shadow::ShadowOutcome;
 use crate::algorithms::util::tool_signals::FailingSet;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -46,6 +47,7 @@ pub struct DecisionObservation<'a> {
     pub failing_set: &'a FailingSet,
 }
 
+/// Bounded non-blocking emitter for routing and shadow observation events.
 #[derive(Debug)]
 pub struct ObservationEmitter {
     key: Vec<u8>,
@@ -55,6 +57,7 @@ pub struct ObservationEmitter {
 }
 
 impl ObservationEmitter {
+    /// Creates the emitter from environment configuration, when enabled.
     pub fn from_env() -> Option<Arc<Self>> {
         let enabled = std::env::var("SWITCHYARD_OBSERVATION_EVENTS")
             .ok()
@@ -101,6 +104,21 @@ impl ObservationEmitter {
         }))
     }
 
+    /// Creates an emitter writing encoded events to a caller-owned channel.
+    pub fn with_sender(
+        sender: mpsc::SyncSender<String>,
+        key: Vec<u8>,
+        key_version: String,
+    ) -> Self {
+        Self {
+            key,
+            key_version,
+            sender: Some(sender),
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Encodes one primary routing decision event.
     pub fn encode_decision(
         &self,
         request: &Request,
@@ -108,16 +126,6 @@ impl ObservationEmitter {
     ) -> String {
         let now_ms = system_time_ms();
         let metadata = request.metadata.as_ref();
-        let ref_or_null = |field: &str, value: Option<&str>| {
-            value
-                .filter(|value| !value.is_empty())
-                .map(|value| self.reference(field, value))
-                .map_or(serde_json::Value::Null, serde_json::Value::String)
-        };
-        let caller_scope = metadata
-            .and_then(|metadata| metadata.http_headers.as_ref())
-            .and_then(|headers| headers.get("x-switchyard-caller-scope"))
-            .and_then(|value| value.to_str().ok());
         let capacity_header_present = metadata
             .and_then(|metadata| metadata.http_headers.as_ref())
             .is_some_and(|headers| headers.contains_key(CAPACITY_HEADER));
@@ -149,20 +157,12 @@ impl ObservationEmitter {
             "failing_set": self.failing_set_summary(observation.failing_set),
             "capacity_header_present": capacity_header_present,
             "judge_called": observation.source == "llm_classifier",
-            "refs": {
-                "key_version": self.key_version,
-                "caller_scope": ref_or_null("caller_scope", caller_scope),
-                "session": ref_or_null("session", metadata.and_then(|metadata| metadata.session_id.as_deref())),
-                "agent": ref_or_null("agent", metadata.and_then(|metadata| metadata.agent_id.as_deref())),
-                "parent_agent": ref_or_null("parent_agent", metadata.and_then(|metadata| metadata.parent_agent_id.as_deref())),
-                "turn": ref_or_null("turn", metadata.and_then(|metadata| metadata.turn_id.as_deref())),
-                "task": ref_or_null("task", metadata.and_then(|metadata| metadata.task_id.as_deref())),
-                "request": ref_or_null("request", metadata.and_then(|metadata| metadata.correlation_id.as_deref())),
-            }
+            "refs": self.refs(request),
         });
         event.to_string()
     }
 
+    /// Encodes the decision context carried to turn completion events.
     pub fn decision_context(
         &self,
         request: &Request,
@@ -187,6 +187,7 @@ impl ObservationEmitter {
         .to_string()
     }
 
+    /// Emits one turn completion event joining the decision context.
     pub fn emit_turn_completion(
         &self,
         context_json: &str,
@@ -238,6 +239,65 @@ impl ObservationEmitter {
         true
     }
 
+    /// Encodes one shadow outcome event.
+    pub fn encode_shadow_outcome(&self, request: &Request, outcome: &ShadowOutcome) -> String {
+        let now_ms = system_time_ms();
+        let event = serde_json::json!({
+            "schema_version": EVENT_SCHEMA_VERSION,
+            "event": "shadow_outcome",
+            "timestamp_ms": now_ms,
+            "decision_id": outcome.decision_id,
+            "route_plan_fingerprint": outcome.plan_fingerprint,
+            "policy_fingerprint": outcome.policy_fingerprint,
+            "policy_mode": "shadow",
+            "primary_tier": outcome.primary_tier,
+            "primary_category": outcome.primary_category,
+            "primary_model": outcome.primary_model,
+            "primary_provider_model": outcome.primary_provider_model,
+            "shadow_tier": outcome.shadow_tier,
+            "shadow_category": outcome.shadow_category,
+            "shadow_model": outcome.shadow_model,
+            "shadow_provider_model": outcome.shadow_provider_model,
+            "sample_rate": outcome.sample_rate,
+            "outcome": outcome.outcome.as_str(),
+            "reason": outcome.reason,
+            "enqueued_at_ms": outcome.enqueued_at_ms,
+            "started_at_ms": outcome.started_at_ms,
+            "finished_at_ms": outcome.finished_at_ms,
+            "queue_wait_ms": outcome.queue_wait_ms,
+            "latency_ms": outcome.latency_ms,
+            "attempts": outcome.attempts,
+            "status_code": outcome.status_code,
+            "response_bytes": outcome.response_bytes,
+            "input_tokens": outcome.input_tokens,
+            "output_tokens": outcome.output_tokens,
+            "response_chars": outcome.response_chars,
+            "response_digest": outcome.response_digest,
+            "response_excerpt": outcome.response_excerpt,
+            "response_excerpt_truncated": outcome.response_excerpt_truncated,
+            "refs": self.refs(request),
+        });
+        event.to_string()
+    }
+
+    /// Emits one bounded shadow outcome event without blocking the caller.
+    pub fn emit_shadow_outcome(&self, request: &Request, outcome: &ShadowOutcome) -> bool {
+        let Some(sender) = &self.sender else {
+            return false;
+        };
+        let line = self.encode_shadow_outcome(request, outcome);
+        if line.len() > 16 * 1024 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if sender.try_send(line).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Emits one primary routing decision event without blocking the caller.
     pub fn emit_decision(&self, request: &Request, observation: &DecisionObservation<'_>) -> bool {
         let Some(sender) = &self.sender else {
             return false;
@@ -254,9 +314,34 @@ impl ObservationEmitter {
         true
     }
 
+    /// Number of events dropped by the bounded emitter.
     #[cfg(test)]
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn refs(&self, request: &Request) -> serde_json::Value {
+        let metadata = request.metadata.as_ref();
+        let ref_or_null = |field: &str, value: Option<&str>| {
+            value
+                .filter(|value| !value.is_empty())
+                .map(|value| self.reference(field, value))
+                .map_or(serde_json::Value::Null, serde_json::Value::String)
+        };
+        let caller_scope = metadata
+            .and_then(|metadata| metadata.http_headers.as_ref())
+            .and_then(|headers| headers.get("x-switchyard-caller-scope"))
+            .and_then(|value| value.to_str().ok());
+        serde_json::json!({
+            "key_version": self.key_version,
+            "caller_scope": ref_or_null("caller_scope", caller_scope),
+            "session": ref_or_null("session", metadata.and_then(|metadata| metadata.session_id.as_deref())),
+            "agent": ref_or_null("agent", metadata.and_then(|metadata| metadata.agent_id.as_deref())),
+            "parent_agent": ref_or_null("parent_agent", metadata.and_then(|metadata| metadata.parent_agent_id.as_deref())),
+            "turn": ref_or_null("turn", metadata.and_then(|metadata| metadata.turn_id.as_deref())),
+            "task": ref_or_null("task", metadata.and_then(|metadata| metadata.task_id.as_deref())),
+            "request": ref_or_null("request", metadata.and_then(|metadata| metadata.correlation_id.as_deref())),
+        })
     }
 
     fn reference(&self, field: &str, value: &str) -> String {
@@ -411,6 +496,61 @@ mod tests {
         assert_eq!(value["final_reply"], true);
         assert_eq!(value["input_tokens"], 10);
         assert!(!line.contains("session-secret"));
+    }
+
+    #[test]
+    fn shadow_outcome_event_is_joinable_and_bounded() {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let emitter = ObservationEmitter::with_sender(sender, b"test-key".to_vec(), "v1".into());
+        let request = Request {
+            metadata: Some(Metadata {
+                session_id: Some("raw-session-secret".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let outcome = ShadowOutcome {
+            decision_id: "decision-shadow".into(),
+            plan_fingerprint: "plan-1".into(),
+            policy_fingerprint: "policy-1".into(),
+            primary_tier: "fast".into(),
+            primary_category: "fast".into(),
+            primary_model: "fast".into(),
+            primary_provider_model: "fast-provider".into(),
+            shadow_tier: Some("balanced".into()),
+            shadow_category: Some("balanced".into()),
+            shadow_model: Some("balanced".into()),
+            shadow_provider_model: Some("balanced-provider".into()),
+            sample_rate: 0.25,
+            outcome: crate::ShadowOutcomeClass::Completed,
+            reason: "completed".into(),
+            enqueued_at_ms: 10,
+            started_at_ms: Some(12),
+            finished_at_ms: 20,
+            queue_wait_ms: 2,
+            latency_ms: 8,
+            attempts: 1,
+            status_code: Some(200),
+            response_bytes: Some(64),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            response_chars: Some(12),
+            response_digest: Some("digest".into()),
+            response_excerpt: None,
+            response_excerpt_truncated: false,
+        };
+        assert!(emitter.emit_shadow_outcome(&request, &outcome));
+        let line = receiver.try_recv().expect("shadow event");
+        assert!(!line.contains("raw-session-secret"));
+        let value: serde_json::Value = serde_json::from_str(&line).expect("json event");
+        assert_eq!(value["event"], "shadow_outcome");
+        assert_eq!(value["decision_id"], "decision-shadow");
+        assert_eq!(value["outcome"], "completed");
+        assert_eq!(value["shadow_model"], "balanced");
+        assert_eq!(value["response_digest"], "digest");
+        assert_eq!(value["response_excerpt"], serde_json::Value::Null);
+        let session_ref = value["refs"]["session"].as_str().expect("session ref");
+        assert!(session_ref.starts_with("v1:"));
     }
 
     #[test]

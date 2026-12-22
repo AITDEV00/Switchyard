@@ -29,6 +29,8 @@ use switchyard_protocol::{
     Response, StopReason,
 };
 
+use crate::algorithms::stage_cascade::observe::ObservationEmitter;
+use crate::algorithms::stage_cascade::plan::StageCascadeShadowConfig;
 use crate::algorithms::util::request_facts::RequestCapabilityFacts;
 use crate::{DriverError, LibsyError, Result, State, observability};
 
@@ -995,6 +997,16 @@ pub trait Algorithm: Send + Sync + 'static {
     /// session's next request is routed with this answer already recorded.
     async fn observe_answer(&self, _session_id: &str, _answer: AnswerSummary) {}
 
+    /// Bounds for background shadow execution, when this algorithm enables it.
+    fn shadow_config(&self) -> Option<&StageCascadeShadowConfig> {
+        None
+    }
+
+    /// Emitter shared with bounded observation events, when configured.
+    fn observation_emitter(&self) -> Option<Arc<ObservationEmitter>> {
+        None
+    }
+
     /// Expose work requests and the final outcome so the host can control execution.
     ///
     /// Each call waits for its host reply. A run ends with one terminal item — [`Step::Done`] on
@@ -1514,6 +1526,7 @@ mod tests {
                                 ),
                             ),
                             provider_confidence: None,
+                            citations: None,
                         },
                     )]
                     .into(),

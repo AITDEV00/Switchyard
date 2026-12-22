@@ -7,18 +7,21 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use switchyard_protocol::{
-    Category, ContentBlock, DecisionAnswer, DecisionResponse, DecisionValue, LlmClientError,
-    LlmRequest, Message, Metadata, ModelId, Request, Response, Role, ToolCall, ToolResult,
+    Category, ContentBlock, DecisionAnswer, DecisionCitation, DecisionResponse, DecisionValue,
+    LlmClientError, LlmRequest, Message, Metadata, ModelId, Request, Response, Role, ToolCall,
+    ToolResult,
 };
 
 use super::StageCascade;
+use super::shadow::shadow_proposal;
 use crate::LlmFallback;
 use crate::algorithms::llm_class::{
     CapabilityJudgeConfig, DecisionJudgeConfig, TaskClassifierConfig,
 };
 use crate::algorithms::stage::StageRouterConfig;
 use crate::algorithms::stage_cascade::plan::{
-    StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageTierPlan,
+    StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageCascadeShadowConfig,
+    StageTierPlan,
 };
 use crate::algorithms::util::affinity::ClassifyTrigger;
 use crate::algorithms::util::stage::PickerMode;
@@ -115,6 +118,7 @@ struct Recorder {
     model_calls: parking_lot::Mutex<Vec<String>>,
     decision_calls: parking_lot::Mutex<Vec<String>>,
     selection: parking_lot::Mutex<Option<String>>,
+    citations: parking_lot::Mutex<Option<Vec<DecisionCitation>>>,
     fail_decisions: parking_lot::Mutex<bool>,
 }
 
@@ -125,6 +129,10 @@ impl Recorder {
 
     fn fail_decisions(self: &Arc<Self>) {
         *self.fail_decisions.lock() = true;
+    }
+
+    fn cite(self: &Arc<Self>, citations: Vec<DecisionCitation>) {
+        *self.citations.lock() = Some(citations);
     }
 
     /// Serves the routed leaf the way a host does after routing: records
@@ -156,6 +164,7 @@ impl Recorder {
                             .clone()
                             .unwrap_or_else(|| EFFICIENT.to_string());
                         recorder.decision_calls.lock().push(selected.clone());
+                        let citations = recorder.citations.lock().clone();
                         let answer = if *recorder.fail_decisions.lock() {
                             Err(LibsyError::client_call(
                                 JUDGE,
@@ -173,6 +182,7 @@ impl Recorder {
                                             probabilities: None,
                                         },
                                         provider_confidence: None,
+                                        citations,
                                     },
                                 )]),
                                 usage: Default::default(),
@@ -821,6 +831,78 @@ async fn decision_verdicts_are_cached_for_an_unchanged_conversation() {
 }
 
 #[tokio::test]
+async fn tiered_judge_records_citations_in_evidence_and_cache() -> Result<()> {
+    let algorithm = cascade();
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let citations = vec![DecisionCitation::Message {
+        index: 0,
+        block: Some(0),
+        reason_code: Some("task_goal".into()),
+    }];
+    recorder.cite(citations.clone());
+    let request = session_request("debug this concurrent scheduler bug");
+    let models = Arc::new(RuntimeModels::new(runtime_models()));
+
+    let first = crate::drive(
+        Arc::clone(&algorithm),
+        request.clone(),
+        Arc::clone(&models),
+        recorder.serve(),
+    )
+    .await?;
+    assert_eq!(first.selected_model_id()?.to_string(), CAPABLE);
+    let first_evidence = first
+        .metadata
+        .expect("routing metadata")
+        .evidence
+        .expect("routing evidence");
+    assert_eq!(first_evidence["source"], "decision_classifier");
+    assert_eq!(first_evidence["citations"], serde_json::json!(citations));
+    assert_eq!(recorder.decision_calls.lock().len(), 1);
+
+    let second = crate::drive(algorithm, request, models, recorder.serve()).await?;
+    assert_eq!(second.selected_model_id()?.to_string(), CAPABLE);
+    let second_evidence = second
+        .metadata
+        .expect("cached routing metadata")
+        .evidence
+        .expect("cached routing evidence");
+    assert_eq!(second_evidence["source"], "decision_cache");
+    assert_eq!(second_evidence["citations"], serde_json::json!(citations));
+    assert_eq!(
+        recorder.decision_calls.lock().len(),
+        1,
+        "a cached tier verdict must carry its citations"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tiered_judge_rejects_unknown_citations_and_falls_open() -> Result<()> {
+    let algorithm = cascade();
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    recorder.cite(vec![DecisionCitation::Evidence {
+        id: "call_missing".into(),
+        reason_code: None,
+    }]);
+    let request = session_request("debug this concurrent scheduler bug");
+    let models = Arc::new(RuntimeModels::new(runtime_models()));
+    let outcome = crate::drive(algorithm, request, Arc::clone(&models), recorder.serve()).await?;
+    assert_eq!(outcome.selected_model_id()?.to_string(), EFFICIENT);
+    let evidence = outcome
+        .metadata
+        .expect("routing metadata")
+        .evidence
+        .expect("routing evidence");
+    assert_eq!(evidence["source"], "fail_open");
+    assert_eq!(evidence["reason_code"], "invalid_verdict");
+    assert_eq!(recorder.decision_calls.lock().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_decision_call_opens_a_cooldown_for_following_turns() {
     let algorithm = cascade();
     let recorder = Arc::new(Recorder::default());
@@ -1307,4 +1389,171 @@ async fn observe_policy_records_but_does_not_serve_a_switch() -> Result<()> {
         "observe mode must not serve the proposed escalation"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn shadow_policy_records_proposal_without_serving_the_switch() -> Result<()> {
+    let algorithm = generic_cascade_with_policy(StageCascadePolicyConfig {
+        mode: StageCascadePolicyMode::Shadow,
+        shadow: Some(StageCascadeShadowConfig::default()),
+        ..Default::default()
+    });
+    assert!(algorithm.shadow_config().is_some());
+    let recorder = Arc::new(Recorder::default());
+    let models = Arc::new(RuntimeModels::new(generic_runtime_models()));
+    let request = failing_tool_request(3);
+    let outcome = crate::drive(algorithm, request, models, recorder.serve()).await?;
+    assert_eq!(outcome.selected_model_id()?.as_str(), "fast");
+    let proposal = shadow_proposal(&outcome.state).expect("shadow proposal");
+    assert_eq!(proposal.primary_tier, "fast");
+    assert_eq!(proposal.primary_category, "fast");
+    assert_eq!(proposal.proposed_tier, "balanced");
+    assert_eq!(proposal.proposed_category, "balanced");
+    assert_eq!(
+        proposal.decision_id,
+        crate::stage_cascade_decision_id(&outcome.state).expect("decision id")
+    );
+    assert_eq!(
+        proposal.policy_fingerprint,
+        StageCascadePolicyConfig {
+            mode: StageCascadePolicyMode::Shadow,
+            shadow: Some(StageCascadeShadowConfig::default()),
+            ..Default::default()
+        }
+        .fingerprint()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shadow_policy_keeps_current_tier_when_judge_proposes_specialist() -> Result<()> {
+    let algorithm = generic_cascade_with_policy(StageCascadePolicyConfig {
+        mode: StageCascadePolicyMode::Shadow,
+        shadow: Some(StageCascadeShadowConfig::default()),
+        ..Default::default()
+    });
+    let recorder = Arc::new(Recorder::default());
+    recorder.select("math");
+    let models = Arc::new(RuntimeModels::new(generic_runtime_models()));
+    let request = session_request("prove this theorem with interacting constraints");
+    let outcome = crate::drive(algorithm, request, models, recorder.serve()).await?;
+    assert_eq!(outcome.selected_model_id()?.as_str(), "fast");
+    let proposal = shadow_proposal(&outcome.state).expect("shadow proposal");
+    assert_eq!(proposal.primary_tier, "fast");
+    assert_eq!(proposal.proposed_tier, "math");
+    assert_eq!(proposal.proposed_category, "math");
+    assert_eq!(recorder.decision_calls.lock().as_slice(), ["math"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn observe_and_enforce_modes_do_not_emit_shadow_proposals() -> Result<()> {
+    for mode in [
+        StageCascadePolicyMode::Observe,
+        StageCascadePolicyMode::Enforce,
+    ] {
+        let algorithm = generic_cascade_with_policy(StageCascadePolicyConfig {
+            mode,
+            shadow: Some(StageCascadeShadowConfig::default()),
+            ..Default::default()
+        });
+        let recorder = Arc::new(Recorder::default());
+        let models = Arc::new(RuntimeModels::new(generic_runtime_models()));
+        let outcome =
+            crate::drive(algorithm, failing_tool_request(3), models, recorder.serve()).await?;
+        assert!(shadow_proposal(&outcome.state).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn shadow_config_validation_rejects_unbounded_and_credential_settings() {
+    StageCascadeShadowConfig::default()
+        .validate()
+        .expect("default shadow config is valid");
+    let invalid = [
+        (
+            StageCascadeShadowConfig {
+                sample_rate: 1.1,
+                ..Default::default()
+            },
+            "sample_rate",
+        ),
+        (
+            StageCascadeShadowConfig {
+                max_concurrency: 0,
+                ..Default::default()
+            },
+            "max_concurrency",
+        ),
+        (
+            StageCascadeShadowConfig {
+                max_queue_depth: 1025,
+                ..Default::default()
+            },
+            "max_queue_depth",
+        ),
+        (
+            StageCascadeShadowConfig {
+                timeout_ms: 0,
+                ..Default::default()
+            },
+            "timeout_ms",
+        ),
+        (
+            StageCascadeShadowConfig {
+                max_response_bytes: 0,
+                ..Default::default()
+            },
+            "max_response_bytes",
+        ),
+        (
+            StageCascadeShadowConfig {
+                max_retries: 4,
+                ..Default::default()
+            },
+            "max_retries",
+        ),
+        (
+            StageCascadeShadowConfig {
+                max_capture_bytes: 0,
+                ..Default::default()
+            },
+            "max_capture_bytes",
+        ),
+        (
+            StageCascadeShadowConfig {
+                forward_headers: vec!["Authorization".into()],
+                ..Default::default()
+            },
+            "credential header",
+        ),
+        (
+            StageCascadeShadowConfig {
+                forward_headers: vec!["x-trace".into(), "X-Trace".into()],
+                ..Default::default()
+            },
+            "duplicate",
+        ),
+        (
+            StageCascadeShadowConfig {
+                forward_headers: vec!["bad header".into()],
+                ..Default::default()
+            },
+            "invalid",
+        ),
+    ];
+    for (shadow, expected) in invalid {
+        let error = StageCascadePolicyConfig {
+            mode: StageCascadePolicyMode::Shadow,
+            shadow: Some(shadow),
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("invalid shadow config must fail");
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected:?} in {error}"
+        );
+    }
 }

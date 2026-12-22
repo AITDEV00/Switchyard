@@ -513,6 +513,9 @@ pub enum AlgorithmSpec {
         /// that can, ahead of the signals, holds, and judge.
         #[serde(default, skip)]
         tier_capabilities: libsy::TierCapabilities,
+        /// Versioned stage cascade policy and bounded shadow settings.
+        #[serde(default)]
+        policy: Option<libsy::StageCascadePolicyConfig>,
         /// Separate policy for delegated sub-agent work.
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
@@ -2437,6 +2440,7 @@ fn build_algorithm(
             picker,
             classifier,
             tier_capabilities,
+            policy,
             subagents,
             ..
         } => {
@@ -2464,6 +2468,9 @@ fn build_algorithm(
             let mut config = settings.stage_config(settings, *picker, threshold);
             config.capable_first_threshold = *capable_first_threshold;
             config.tier_capabilities = *tier_capabilities;
+            if let Some(policy) = policy {
+                config.policy = policy.clone();
+            }
             config.llm_fallback = Some(classifier.cascade_fallback(
                 route_name,
                 capable_target,

@@ -10,6 +10,7 @@ pub(crate) mod llm_judge;
 pub(crate) mod prompts;
 pub mod request_facts;
 pub(crate) mod robustness;
+pub(crate) mod semantic_actions;
 pub(crate) mod stage;
 pub mod subagent;
 pub(crate) mod target_selector;

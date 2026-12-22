@@ -23,6 +23,9 @@ use switchyard_protocol::codex_namespaces::{split_qualified_name, tool_namespace
 use switchyard_protocol::{ContentBlock, Request, Role, WireFormat};
 
 use super::affinity::is_user_turn;
+use super::semantic_actions::{
+    ActionKind, ActionSummary, CanonicalTarget, ProjectedStep, summarize_actions,
+};
 use crate::{LibsyError, Result};
 
 use crate::core::processor::{Event, Processor};
@@ -421,6 +424,34 @@ pub fn failing_set_delta(previous: &FailingSet, current: &FailingSet) -> Option<
     })
 }
 
+/// Bounded, privacy-safe summary of canonical tool actions and read coverage.
+///
+/// Targets are canonicalized and digested inside the extractor; only counts and
+/// booleans are exposed. Parallel calls in one assistant response share a round,
+/// so they do not inflate round, target, or repeated-read counts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SemanticActionSignals {
+    /// Distinct assistant rounds with at least one recognized tool action.
+    pub action_rounds: u32,
+    /// Distinct canonical action kinds observed, in `0..=5`.
+    pub action_kind_count: u8,
+    /// Distinct canonical targets observed, bounded by the extractor.
+    pub distinct_targets: u32,
+    /// Distinct edited files with a canonical target.
+    pub edited_files: u32,
+    /// Edited files that were read in an earlier round before their first edit.
+    pub edited_files_read_before: u32,
+    /// Edited files whose first edit had no earlier read.
+    pub uncovered_edits: u32,
+    /// Read rounds repeating a target read in an earlier round.
+    pub repeated_read_incidents: u32,
+    /// Repeated reads of an unchanged target with the same result and no intervening mutation.
+    pub stale_read_incidents: u32,
+    /// A canonical target was read in at least three distinct rounds with the same
+    /// result and no intervening mutation.
+    pub loop_repeated_read: bool,
+}
+
 /// Tool-execution signals extracted from a normalized [`Request`].
 ///
 /// A request-side processor stores these signals in [`State`](crate::State) for
@@ -502,6 +533,8 @@ pub struct ToolSignals {
     pub failing_set: FailingSet,
     /// Failing tests reported by the verification attempt before the latest one.
     pub previous_failing_set: FailingSet,
+    /// Canonical action projection and read-coverage signals.
+    pub semantic_actions: SemanticActionSignals,
 }
 
 impl ToolSignals {
@@ -554,6 +587,7 @@ impl ToolSignals {
             || self.same_file_churn
             || self.edits_since_verification
             || self.verification_failed
+            || self.semantic_actions.loop_repeated_read
             || deep_exploring
     }
 }
@@ -1528,6 +1562,7 @@ fn extract_tool_signals_with_window_and_semantics(
     signal.verification_failed = trajectory.verification_failed;
     signal.failing_set = trajectory.failing_set;
     signal.previous_failing_set = trajectory.previous_failing_set;
+    signal.semantic_actions = trajectory.semantic_actions;
     signal
 }
 
@@ -1542,6 +1577,7 @@ struct TrajectorySignals {
     verification_failed: bool,
     failing_set: FailingSet,
     previous_failing_set: FailingSet,
+    semantic_actions: SemanticActionSignals,
 }
 
 struct TrajectoryStep {
@@ -1549,6 +1585,8 @@ struct TrajectoryStep {
     signature: String,
     result: String,
     hard_error: bool,
+    kind: ActionKind,
+    target: Option<CanonicalTarget>,
     mutated: bool,
     mutated_path: Option<String>,
     verification: bool,
@@ -1560,6 +1598,8 @@ struct TrajectoryStep {
 struct PendingTrajectoryCall {
     round: usize,
     signature: String,
+    semantic: ToolSemantic,
+    target: Option<CanonicalTarget>,
     mutated: bool,
     mutated_path: Option<String>,
     command: Option<String>,
@@ -1587,6 +1627,7 @@ fn trajectory_call(
     let mutated = matches!(semantic, ToolSemantic::Mutate(_)) || code_mode_patch;
     let command = command_field.and_then(command_text);
     let mutated_path = mutated.then(|| file_path_of(arguments)).flatten();
+    let target = action_target(arguments, command_field);
     let signature = format!(
         "{}|{}",
         call.name.to_ascii_lowercase(),
@@ -1595,10 +1636,176 @@ fn trajectory_call(
     PendingTrajectoryCall {
         round,
         signature,
+        semantic,
+        target,
         mutated,
         mutated_path,
         command,
     }
+}
+
+fn action_target(arguments: &Value, command: Option<&Value>) -> Option<CanonicalTarget> {
+    file_path_of(arguments)
+        .or_else(|| patch_path_of(arguments))
+        .or_else(|| command.and_then(shell_path_target))
+        .as_deref()
+        .and_then(CanonicalTarget::parse)
+}
+
+fn patch_path_of(arguments: &Value) -> Option<String> {
+    let patch = ["patch", "input"]
+        .iter()
+        .find_map(|key| arguments.get(*key).and_then(Value::as_str))?;
+    patch.lines().find_map(|line| {
+        let trimmed = line.trim();
+        [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ]
+        .iter()
+        .find_map(|marker| {
+            trimmed
+                .strip_prefix(marker)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+        })
+    })
+}
+
+fn shell_path_target(command: &Value) -> Option<String> {
+    let command = match command {
+        Value::String(command) => command.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return None,
+    };
+    shell_segments(&command).find_map(shell_segment_target)
+}
+
+fn shell_segment_target(segment: &str) -> Option<String> {
+    let words = shlex::split(segment).unwrap_or_else(|| {
+        segment
+            .split_ascii_whitespace()
+            .map(str::to_string)
+            .collect()
+    });
+    let mut program_index = 0;
+    if words.first().is_some_and(|word| word == "env") {
+        program_index = 1;
+        while program_index < words.len()
+            && (words[program_index].starts_with('-') || words[program_index].contains('='))
+        {
+            program_index += 1;
+        }
+    }
+    let program = words.get(program_index).map(|word| program_name(word))?;
+    if program == "git" {
+        return git_subcommand_target(&words, program_index + 1);
+    }
+    let mut input_redirect = None;
+    let mut output_redirect = None;
+    let mut operands = Vec::new();
+    let mut index = program_index + 1;
+    while index < words.len() {
+        match words[index].as_str() {
+            "<" | "<<" => {
+                input_redirect = words.get(index + 1).cloned();
+                index += 2;
+            }
+            ">" | ">>" => {
+                output_redirect = words.get(index + 1).cloned();
+                index += 2;
+            }
+            word => {
+                if let Some(target) = word.strip_prefix('>').filter(|target| !target.is_empty()) {
+                    output_redirect = Some(target.to_string());
+                } else if let Some(target) =
+                    word.strip_prefix('<').filter(|target| !target.is_empty())
+                {
+                    input_redirect = Some(target.to_string());
+                } else if !word.starts_with('-') {
+                    operands.push(word.to_string());
+                }
+                index += 1;
+            }
+        }
+    }
+    let recognized =
+        BASH_READ_COMMANDS.contains(&program) || matches!(program, "sed" | "perl" | "cp" | "mv");
+    if recognized {
+        return operands.pop().or(input_redirect).or(output_redirect);
+    }
+    output_redirect.or(input_redirect)
+}
+
+fn git_subcommand_target(words: &[String], start: usize) -> Option<String> {
+    let mut index = start;
+    while index < words.len() {
+        let word = &words[index];
+        if matches!(
+            word.as_str(),
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--config-env"
+                | "--super-prefix"
+        ) {
+            index += 2;
+        } else if word.starts_with('-') {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    let subcommand = words.get(index)?.as_str();
+    if matches!(
+        subcommand,
+        "status" | "branch" | "rev-parse" | "remote" | "config" | "tag"
+    ) {
+        return None;
+    }
+    if !matches!(
+        subcommand,
+        "diff"
+            | "show"
+            | "log"
+            | "blame"
+            | "grep"
+            | "ls-files"
+            | "ls-tree"
+            | "show-ref"
+            | "check-ignore"
+            | "merge-base"
+            | "restore"
+            | "apply"
+            | "am"
+            | "add"
+    ) {
+        return None;
+    }
+    let mut operands = Vec::new();
+    let mut after_separator = false;
+    for word in &words[index + 1..] {
+        if word == "--" {
+            after_separator = true;
+            continue;
+        }
+        if !after_separator && word.starts_with('-') {
+            continue;
+        }
+        operands.push(word.as_str());
+    }
+    if subcommand == "grep" && !after_separator && operands.len() < 2 {
+        return None;
+    }
+    operands.last().map(|word| (*word).to_string())
 }
 
 fn extract_trajectory_signals(
@@ -1660,11 +1867,16 @@ fn extract_trajectory_signals(
                     } else {
                         FailingSet::Unknown
                     };
+                    let reads = matches!(info.semantic, ToolSemantic::Observe);
+                    let plan = matches!(info.semantic, ToolSemantic::Plan);
+                    let kind = ActionKind::project(reads, info.mutated, verification, plan);
                     steps.push(TrajectoryStep {
                         round: info.round,
                         signature: info.signature,
                         result: result_fingerprint(&text),
                         hard_error,
+                        kind,
+                        target: info.target,
                         mutated: info.mutated,
                         mutated_path: info.mutated_path,
                         verification,
@@ -1787,6 +1999,15 @@ fn extract_trajectory_signals(
         }
     }
     let same_file_churn = path_rounds.values().any(|rounds| rounds.len() >= 5);
+    let projected = steps.iter().map(|step| ProjectedStep {
+        round: step.round,
+        kind: step.kind,
+        target: step.target.as_ref(),
+        mutates: step.mutated,
+        result_digest: step.result.as_str(),
+        resets_drift: step.mutated || step.verification_outcome == Some(true),
+    });
+    let semantic_actions = semantic_action_signals(summarize_actions(projected));
 
     TrajectorySignals {
         loop_repeated_result: repeated_result,
@@ -1798,6 +2019,21 @@ fn extract_trajectory_signals(
         verification_failed,
         failing_set,
         previous_failing_set,
+        semantic_actions,
+    }
+}
+
+fn semantic_action_signals(summary: ActionSummary) -> SemanticActionSignals {
+    SemanticActionSignals {
+        action_rounds: summary.action_rounds,
+        action_kind_count: summary.action_kind_count(),
+        distinct_targets: summary.distinct_targets,
+        edited_files: summary.edited_files,
+        edited_files_read_before: summary.edited_files_read_before,
+        uncovered_edits: summary.uncovered_edits,
+        repeated_read_incidents: summary.repeated_read_incidents,
+        stale_read_incidents: summary.stale_read_incidents,
+        loop_repeated_read: summary.loop_repeated_read,
     }
 }
 
@@ -2298,6 +2534,7 @@ fn build_signal(
         verification_failed: false,
         failing_set: FailingSet::Unknown,
         previous_failing_set: FailingSet::Unknown,
+        semantic_actions: SemanticActionSignals::default(),
     }
 }
 
@@ -4588,5 +4825,266 @@ mod tests {
             .expect("two known sets");
         assert!(delta.is_clean_shrink());
         assert_eq!(delta.newly_passing, vec!["tests/test_a.py::test_one"]);
+    }
+
+    #[test]
+    fn read_coverage_tracks_covered_and_uncovered_edits() {
+        let mut messages = vec![Message::text(Role::User, "fix the bug")];
+        messages.push(call_message(
+            "read_1",
+            "Read",
+            json!({"file_path": "./src/lib.rs"}),
+        ));
+        messages.push(result_message("read_1", "contents"));
+        messages.push(call_message(
+            "edit_1",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        messages.push(result_message("edit_1", "edit applied"));
+        messages.push(call_message(
+            "edit_2",
+            "Edit",
+            json!({"file_path": "src/other.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        messages.push(result_message("edit_2", "edit applied"));
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        let actions = signals.semantic_actions;
+        assert_eq!(actions.action_rounds, 3);
+        assert_eq!(actions.action_kind_count, 2);
+        assert_eq!(actions.distinct_targets, 2);
+        assert_eq!(actions.edited_files, 2);
+        assert_eq!(actions.edited_files_read_before, 1);
+        assert_eq!(actions.uncovered_edits, 1);
+        assert_eq!(actions.repeated_read_incidents, 0);
+        assert_eq!(actions.stale_read_incidents, 0);
+        assert!(!actions.loop_repeated_read);
+    }
+
+    #[test]
+    fn shell_read_target_covers_edit_of_same_path() {
+        let mut messages = vec![Message::text(Role::User, "fix the bug")];
+        messages.push(call_message(
+            "read_1",
+            "Bash",
+            json!({"command": "cat src/lib.rs"}),
+        ));
+        messages.push(result_message("read_1", "contents"));
+        messages.push(call_message(
+            "edit_1",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        messages.push(result_message("edit_1", "edit applied"));
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert_eq!(signals.semantic_actions.edited_files, 1);
+        assert_eq!(signals.semantic_actions.edited_files_read_before, 1);
+        assert_eq!(signals.semantic_actions.uncovered_edits, 0);
+    }
+
+    #[test]
+    fn git_status_has_no_target_while_path_subcommands_use_path_operand() {
+        for command in [
+            "git status",
+            "git status --short",
+            "git branch --show-current",
+        ] {
+            assert_eq!(shell_path_target(&json!(command)), None, "{command}");
+        }
+        for (command, expected) in [
+            ("git diff --stat src/lib.rs", "src/lib.rs"),
+            ("git show src/lib.rs", "src/lib.rs"),
+            ("git log --oneline src/lib.rs", "src/lib.rs"),
+            ("git blame src/lib.rs", "src/lib.rs"),
+            ("git grep needle src/lib.rs", "src/lib.rs"),
+            ("git ls-files src/lib.rs", "src/lib.rs"),
+            ("git diff -- src/lib.rs", "src/lib.rs"),
+        ] {
+            assert_eq!(
+                shell_path_target(&json!(command)).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_calls_in_one_response_do_not_inflate_semantic_counts() {
+        let calls = vec![
+            ContentBlock::ToolCall(ToolCall {
+                id: "p1".to_string(),
+                name: "Read".to_string(),
+                arguments: json!({"file_path": "src/main.rs"}),
+            }),
+            ContentBlock::ToolCall(ToolCall {
+                id: "p2".to_string(),
+                name: "Read".to_string(),
+                arguments: json!({"file_path": "src/main.rs"}),
+            }),
+            ContentBlock::ToolCall(ToolCall {
+                id: "p3".to_string(),
+                name: "Read".to_string(),
+                arguments: json!({"file_path": "src/main.rs"}),
+            }),
+        ];
+        let messages = vec![
+            Message::text(Role::User, "fix the build"),
+            Message::new(Role::Assistant, calls),
+            result_message("p1", "same contents"),
+            result_message("p2", "same contents"),
+            result_message("p3", "same contents"),
+        ];
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        let actions = signals.semantic_actions;
+        assert_eq!(actions.action_rounds, 1);
+        assert_eq!(actions.action_kind_count, 1);
+        assert_eq!(actions.distinct_targets, 1);
+        assert_eq!(actions.repeated_read_incidents, 0);
+        assert_eq!(actions.stale_read_incidents, 0);
+        assert!(!actions.loop_repeated_read);
+        assert!(!signals.loop_repeated_result);
+        assert!(!signals.loop_repeated_call);
+    }
+
+    #[test]
+    fn repeated_same_target_reads_across_rounds_classify_no_progress_loop() {
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        for offset in 1..=3 {
+            let id = format!("read_{offset}");
+            messages.push(call_message(
+                &id,
+                "Read",
+                json!({"file_path": "src/main.rs", "offset": offset, "limit": 40}),
+            ));
+            messages.push(result_message(&id, "same contents"));
+        }
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        let actions = signals.semantic_actions;
+        assert_eq!(actions.distinct_targets, 1);
+        assert_eq!(actions.repeated_read_incidents, 2);
+        assert_eq!(actions.stale_read_incidents, 2);
+        assert!(actions.loop_repeated_read);
+        assert!(!signals.loop_repeated_result);
+        assert!(!signals.loop_repeated_call);
+        assert!(signals.has_routing_signal());
+        let outcome =
+            crate::algorithms::stage_cascade::ledger::classify_tool_signals(Some(&signals));
+        assert_eq!(
+            outcome.class,
+            crate::algorithms::stage_cascade::ledger::OutcomeClass::NoProgress
+        );
+        assert_eq!(
+            outcome.reason,
+            crate::algorithms::stage_cascade::ledger::OutcomeReason::Loop
+        );
+    }
+
+    #[test]
+    fn action_diversity_reports_kinds_without_making_reads_progress() {
+        let mut messages = vec![Message::text(Role::User, "inspect the repo")];
+        for (index, path) in ["src/a.rs", "src/b.rs", "src/c.rs"].iter().enumerate() {
+            let id = format!("read_{index}");
+            messages.push(call_message(&id, "Read", json!({"file_path": path})));
+            messages.push(result_message(&id, &format!("contents {index}")));
+        }
+        messages.push(call_message("plan_1", "TodoWrite", json!({"todos": []})));
+        messages.push(result_message("plan_1", "updated"));
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        let actions = signals.semantic_actions;
+        assert_eq!(actions.action_rounds, 4);
+        assert_eq!(actions.action_kind_count, 2);
+        assert_eq!(actions.distinct_targets, 3);
+        assert!(!actions.loop_repeated_read);
+        let outcome =
+            crate::algorithms::stage_cascade::ledger::classify_tool_signals(Some(&signals));
+        assert_eq!(
+            outcome.class,
+            crate::algorithms::stage_cascade::ledger::OutcomeClass::Unattributable
+        );
+        assert_eq!(
+            outcome.reason,
+            crate::algorithms::stage_cascade::ledger::OutcomeReason::Activity
+        );
+    }
+
+    #[test]
+    fn mixed_read_edit_verify_diversity_preserves_verified_progress() {
+        let mut messages = vec![Message::text(Role::User, "fix and verify")];
+        messages.push(call_message(
+            "read_1",
+            "Read",
+            json!({"file_path": "src/lib.rs"}),
+        ));
+        messages.push(result_message("read_1", "contents"));
+        messages.push(call_message(
+            "edit_1",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        messages.push(result_message("edit_1", "edit applied"));
+        messages.push(call_message(
+            "test_1",
+            "Bash",
+            json!({"command": "cargo test"}),
+        ));
+        messages.push(result_message(
+            "test_1",
+            "test result: ok. 1 passed; 0 failed",
+        ));
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        let actions = signals.semantic_actions;
+        assert_eq!(actions.action_kind_count, 3);
+        assert_eq!(actions.distinct_targets, 1);
+        assert_eq!(actions.edited_files, 1);
+        assert_eq!(actions.edited_files_read_before, 1);
+        assert_eq!(actions.uncovered_edits, 0);
+        let outcome =
+            crate::algorithms::stage_cascade::ledger::classify_tool_signals(Some(&signals));
+        assert_eq!(
+            outcome.class,
+            crate::algorithms::stage_cascade::ledger::OutcomeClass::Progress
+        );
+        assert_eq!(
+            outcome.reason,
+            crate::algorithms::stage_cascade::ledger::OutcomeReason::VerifiedGreenAfterEdit
+        );
+    }
+
+    #[test]
+    fn tool_signal_outcomes_stay_compatible_with_default_semantic_fields() {
+        let activity = ToolSignals::default();
+        let outcome =
+            crate::algorithms::stage_cascade::ledger::classify_tool_signals(Some(&activity));
+        assert_eq!(
+            outcome.class,
+            crate::algorithms::stage_cascade::ledger::OutcomeClass::Unattributable
+        );
+        assert_eq!(
+            outcome.reason,
+            crate::algorithms::stage_cascade::ledger::OutcomeReason::Activity
+        );
+        let unverified = ToolSignals {
+            edits_since_verification: true,
+            ..ToolSignals::default()
+        };
+        let outcome =
+            crate::algorithms::stage_cascade::ledger::classify_tool_signals(Some(&unverified));
+        assert_eq!(
+            outcome.class,
+            crate::algorithms::stage_cascade::ledger::OutcomeClass::NoProgress
+        );
+        assert_eq!(
+            outcome.reason,
+            crate::algorithms::stage_cascade::ledger::OutcomeReason::UnverifiedEdit
+        );
+        let none = crate::algorithms::stage_cascade::ledger::classify_tool_signals(None);
+        assert_eq!(
+            none.class,
+            crate::algorithms::stage_cascade::ledger::OutcomeClass::Unattributable
+        );
+        assert_eq!(
+            none.reason,
+            crate::algorithms::stage_cascade::ledger::OutcomeReason::NoSignal
+        );
     }
 }

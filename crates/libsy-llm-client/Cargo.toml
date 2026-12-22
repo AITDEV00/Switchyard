@@ -24,8 +24,11 @@ reqwest.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 opentelemetry = { workspace = true, features = ["metrics"] }
 parking_lot.workspace = true
+rand.workspace = true
+sha2.workspace = true
 http.workspace = true
 httpdate.workspace = true
 serde_json.workspace = true

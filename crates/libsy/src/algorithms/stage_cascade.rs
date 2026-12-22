@@ -34,6 +34,7 @@ pub mod eligibility;
 pub mod ledger;
 pub mod observe;
 pub mod plan;
+pub mod shadow;
 mod tiers;
 
 use super::fall_through::FallThrough;
@@ -41,7 +42,10 @@ use super::stage::StageRouterConfig;
 use crate::Result;
 use crate::core::algorithm::{Algorithm, Driver, RoutingOutcome};
 use crate::core::state::{State, StateValue};
-use plan::{MAX_TIERS, StageCascadePlan, StageTierPlan};
+use observe::ObservationEmitter;
+use plan::{
+    MAX_TIERS, StageCascadePlan, StageCascadePolicyMode, StageCascadeShadowConfig, StageTierPlan,
+};
 pub use tiers::DECISION_ID_STATE_KEY;
 
 /// Returns the routing decision identifier recorded by the stage cascade, when present.
@@ -67,6 +71,8 @@ const STAGE_CASCADE: &str = "stage_cascade";
 /// stage tiers.
 pub struct StageCascade {
     route: FallThrough,
+    shadow: Option<StageCascadeShadowConfig>,
+    observer: Option<Arc<ObservationEmitter>>,
 }
 
 impl StageCascade {
@@ -81,10 +87,27 @@ impl StageCascade {
     /// includes a fallback judge that is absent, retains verdicts, or is not a
     /// tiered decision judge.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
+        Self::build(config, ObservationEmitter::from_env())
+    }
+
+    /// Builds the cascade with an explicit observation emitter.
+    pub fn with_observer(
+        config: StageRouterConfig,
+        observer: Option<Arc<ObservationEmitter>>,
+    ) -> Result<Self> {
+        Self::build(config, observer)
+    }
+
+    fn build(config: StageRouterConfig, observer: Option<Arc<ObservationEmitter>>) -> Result<Self> {
         config.policy.validate()?;
+        let shadow = (config.policy.mode == StageCascadePolicyMode::Shadow)
+            .then(|| config.policy.shadow.clone())
+            .flatten();
         if config.route_plan.is_some() {
             return Ok(Self {
-                route: tiers::build_tiered_route(config)?,
+                route: tiers::build_tiered_route(config, observer.clone())?,
+                shadow,
+                observer,
             });
         }
         let fallback =
@@ -105,7 +128,9 @@ impl StageCascade {
             ..config
         };
         Ok(Self {
-            route: tiers::build_tiered_route(config)?,
+            route: tiers::build_tiered_route(config, observer.clone())?,
+            shadow,
+            observer,
         })
     }
 }
@@ -194,5 +219,13 @@ impl Algorithm for StageCascade {
         answer: crate::core::algorithm::AnswerSummary,
     ) {
         self.route.observe_answer(session_id, answer).await;
+    }
+
+    fn shadow_config(&self) -> Option<&StageCascadeShadowConfig> {
+        self.shadow.as_ref()
+    }
+
+    fn observation_emitter(&self) -> Option<Arc<ObservationEmitter>> {
+        self.observer.clone()
     }
 }

@@ -97,13 +97,53 @@ pub struct DecisionResponse {
     pub usage: Usage,
 }
 
-/// An answer and separate, optional provider confidence.
+/// Maximum number of citations a decision answer may carry.
+pub const MAX_DECISION_CITATIONS: usize = 8;
+
+/// Maximum bytes in a citation reason code.
+pub const MAX_DECISION_CITATION_CODE_BYTES: usize = 64;
+
+/// Maximum bytes in a citation evidence identifier.
+pub const MAX_DECISION_CITATION_ID_BYTES: usize = 128;
+
+/// A bounded reference to one supplied context item backing an answer.
+///
+/// Citations name positions or identifiers in the request's input rather than
+/// copying its content, so they stay bounded and privacy-safe.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DecisionCitation {
+    /// A supplied input item, optionally narrowed to one content block.
+    Message {
+        /// Zero-based index into the supplied input items.
+        index: u32,
+        /// Zero-based content block index within the item, when narrowed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<u32>,
+        /// Optional bounded reason code for citing this item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_code: Option<String>,
+    },
+    /// A supplied tool call or result, named by its tool-call ID.
+    Evidence {
+        /// Tool-call ID present in the supplied context.
+        id: String,
+        /// Optional bounded reason code for citing this evidence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason_code: Option<String>,
+    },
+}
+
+/// An answer and separate, optional provider confidence or cited evidence.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionAnswer {
     /// The estimate for the matching question.
     pub value: DecisionValue,
     /// Provider-specific confidence, distinct from answer probabilities.
     pub provider_confidence: Option<ProviderConfidence>,
+    /// Optional bounded references to supplied context backing the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citations: Option<Vec<DecisionCitation>>,
 }
 
 /// A typed estimate; missing distributions remain unknown.
@@ -136,4 +176,60 @@ pub enum BooleanEstimate {
     Value(bool),
     /// Probability of true; algorithms choose their own thresholds.
     ProbabilityTrue(Probability),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn answers_without_citations_parse_and_serialize_compatibly() {
+        let answer: DecisionAnswer = serde_json::from_value(json!({
+            "value": {
+                "type": "choice",
+                "data": {
+                    "selected": "capable",
+                    "probabilities": {"capable": 0.9, "efficient": 0.1}
+                }
+            },
+            "provider_confidence": 0.8
+        }))
+        .expect("an answer without citations must parse");
+        assert_eq!(answer.citations, None);
+        let encoded = serde_json::to_value(&answer).expect("answer serializes");
+        assert!(encoded.get("citations").is_none());
+    }
+
+    #[test]
+    fn citations_round_trip_and_reject_malformed_shapes() {
+        let citations = vec![
+            DecisionCitation::Message {
+                index: 1,
+                block: Some(0),
+                reason_code: Some("task_goal".into()),
+            },
+            DecisionCitation::Evidence {
+                id: "call_0".into(),
+                reason_code: None,
+            },
+        ];
+        let encoded = serde_json::to_value(&citations).expect("citations serialize");
+        assert_eq!(
+            serde_json::from_value::<Vec<DecisionCitation>>(encoded).expect("citations parse"),
+            citations
+        );
+
+        for invalid in [
+            json!([{"type": "message", "index": 0, "unexpected": true}]),
+            json!([{"type": "message"}]),
+            json!([{"type": "unknown", "id": "call_0"}]),
+            json!([{"type": "evidence", "id": "call_0", "extra": 1}]),
+        ] {
+            assert!(
+                serde_json::from_value::<Vec<DecisionCitation>>(invalid).is_err(),
+                "malformed citation shape must be rejected"
+            );
+        }
+    }
 }

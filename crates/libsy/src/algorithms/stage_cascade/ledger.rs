@@ -288,6 +288,7 @@ pub fn classify_tool_signals(signals: Option<&ToolSignals>) -> OutcomeObservatio
         || signals.loop_alternating
         || signals.loop_error_streak
         || signals.same_file_churn
+        || signals.semantic_actions.loop_repeated_read
     {
         return OutcomeObservation {
             class: OutcomeClass::NoProgress,

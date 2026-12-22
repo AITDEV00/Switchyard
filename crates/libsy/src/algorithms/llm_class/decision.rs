@@ -12,8 +12,10 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
-    Category, ChoiceOption, DecisionKind, DecisionQuestion, DecisionRequest, DecisionValue,
-    LlmClientError, Message, ModelId, Request, Response, Role,
+    Category, ChoiceOption, ContentBlock, DecisionCitation, DecisionKind, DecisionQuestion,
+    DecisionRequest, DecisionValue, LlmClientError, MAX_DECISION_CITATION_CODE_BYTES,
+    MAX_DECISION_CITATION_ID_BYTES, MAX_DECISION_CITATIONS, Message, ModelId, Request, Response,
+    Role,
 };
 
 use crate::algorithms::llm_class::TaskInput;
@@ -82,6 +84,129 @@ fn route_request(messages: &[Message], question: &DecisionQuestion) -> Result<De
             .map_err(|error| LibsyError::external("serializing decision input", error))?,
         questions: BTreeMap::from([(ROUTE.into(), question.clone())]),
     })
+}
+
+/// Supplied context a decision answer may cite.
+struct CitationContext<'a> {
+    message_blocks: Vec<usize>,
+    evidence_ids: BTreeSet<&'a str>,
+}
+
+impl<'a> CitationContext<'a> {
+    fn from_messages(messages: &'a [Message]) -> Self {
+        let message_blocks = messages
+            .iter()
+            .map(|message| message.content.len())
+            .collect();
+        let evidence_ids = messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolCall(call) => Some(call.id.as_str()),
+                ContentBlock::ToolResult(result) => Some(result.tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        Self {
+            message_blocks,
+            evidence_ids,
+        }
+    }
+}
+
+fn valid_reason_code(reason: &str) -> bool {
+    !reason.is_empty()
+        && reason.len() <= MAX_DECISION_CITATION_CODE_BYTES
+        && reason.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | ':')
+        })
+}
+
+fn validate_citations(
+    citations: Option<&[DecisionCitation]>,
+    context: &CitationContext<'_>,
+    judge: &ModelId,
+) -> Result<Option<Vec<DecisionCitation>>> {
+    let Some(citations) = citations else {
+        return Ok(None);
+    };
+    if citations.len() > MAX_DECISION_CITATIONS {
+        return Err(LibsyError::invalid_decision(
+            judge.clone(),
+            "decision answer carries too many citations",
+        ));
+    }
+    for citation in citations {
+        match citation {
+            DecisionCitation::Message {
+                index,
+                block,
+                reason_code,
+            } => {
+                if reason_code
+                    .as_deref()
+                    .is_some_and(|reason| !valid_reason_code(reason))
+                {
+                    return Err(LibsyError::invalid_decision(
+                        judge.clone(),
+                        "decision citation reason code is invalid",
+                    ));
+                }
+                let blocks = usize::try_from(*index)
+                    .ok()
+                    .and_then(|index| context.message_blocks.get(index))
+                    .ok_or_else(|| {
+                        LibsyError::invalid_decision(
+                            judge.clone(),
+                            "decision citation message index is out of range",
+                        )
+                    })?;
+                if let Some(block) = *block {
+                    if usize::try_from(block)
+                        .ok()
+                        .is_none_or(|block| block >= *blocks)
+                    {
+                        return Err(LibsyError::invalid_decision(
+                            judge.clone(),
+                            "decision citation block index is out of range",
+                        ));
+                    }
+                } else if *blocks == 0 {
+                    return Err(LibsyError::invalid_decision(
+                        judge.clone(),
+                        "decision citation message has no content",
+                    ));
+                }
+            }
+            DecisionCitation::Evidence { id, reason_code } => {
+                if reason_code
+                    .as_deref()
+                    .is_some_and(|reason| !valid_reason_code(reason))
+                {
+                    return Err(LibsyError::invalid_decision(
+                        judge.clone(),
+                        "decision citation reason code is invalid",
+                    ));
+                }
+                if id.is_empty()
+                    || id.len() > MAX_DECISION_CITATION_ID_BYTES
+                    || id.chars().any(char::is_control)
+                {
+                    return Err(LibsyError::invalid_decision(
+                        judge.clone(),
+                        "decision citation evidence id is malformed",
+                    ));
+                }
+                if !context.evidence_ids.contains(id.as_str()) {
+                    return Err(LibsyError::invalid_decision(
+                        judge.clone(),
+                        "decision citation references unknown evidence",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(Some(citations.to_vec()))
 }
 
 /// Question and cutoff policy for a decision judge.
@@ -198,12 +323,19 @@ struct TierSelection {
     confidence: Option<f64>,
     margin: Option<f64>,
     provider_confidence: Option<f64>,
+    citations: Option<Vec<DecisionCitation>>,
+}
+
+#[derive(Clone, Debug)]
+struct ScoreSelection {
+    score: f64,
+    citations: Option<Vec<DecisionCitation>>,
 }
 
 #[derive(Clone)]
 enum CachedDecision {
     Tier(TierSelection),
-    Score(f64),
+    Score(ScoreSelection),
 }
 
 struct CacheEntry {
@@ -457,9 +589,10 @@ impl DecisionClassifier {
     async fn try_score(
         &self,
         decision: DecisionRequest,
+        context: &CitationContext<'_>,
         driver: &Driver,
         judge: &ModelId,
-    ) -> Result<f64> {
+    ) -> Result<ScoreSelection> {
         let response = driver.call_decision(decision, judge.clone()).await?;
         let answer = response
             .answers
@@ -476,6 +609,7 @@ impl DecisionClassifier {
             ));
         };
         self.validated_choice(selected, Some(probabilities), judge)?;
+        let citations = validate_citations(answer.citations.as_deref(), context, judge)?;
         let score_option = &self.config.apply_cutoff_to;
         let score = probabilities
             .get(score_option)
@@ -492,7 +626,7 @@ impl DecisionClassifier {
                 "decision probability must be between 0 and 1",
             ));
         }
-        Ok(score)
+        Ok(ScoreSelection { score, citations })
     }
 
     fn validated_choice(
@@ -587,6 +721,7 @@ impl DecisionClassifier {
     async fn try_select_tier(
         &self,
         decision: DecisionRequest,
+        context: &CitationContext<'_>,
         driver: &Driver,
         judge: &ModelId,
     ) -> Result<TierSelection> {
@@ -606,6 +741,7 @@ impl DecisionClassifier {
             ));
         };
         self.validated_choice(selected, probabilities.as_ref(), judge)?;
+        let citations = validate_citations(answer.citations.as_deref(), context, judge)?;
         let (confidence, margin) = probabilities
             .as_ref()
             .map(|probabilities| {
@@ -628,6 +764,7 @@ impl DecisionClassifier {
                 confidence,
                 margin,
                 provider_confidence: answer.provider_confidence.map(|confidence| confidence.0),
+                citations,
             });
         }
         let category = self
@@ -647,6 +784,7 @@ impl DecisionClassifier {
             confidence,
             margin,
             provider_confidence: answer.provider_confidence.map(|confidence| confidence.0),
+            citations,
         })
     }
 }
@@ -665,6 +803,7 @@ impl Classifier for DecisionClassifier {
             messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
         }
         let decision = route_request(&messages, &self.question)?;
+        let citation_context = CitationContext::from_messages(&messages);
         let cache_key = self.cache_key(request, judge);
         let breaker_key = Self::breaker_key(request);
         let cached = cache_key.as_deref().and_then(|key| self.cache_get(key));
@@ -679,6 +818,7 @@ impl Classifier for DecisionClassifier {
                         "selected_probability": selection.confidence,
                         "margin": selection.margin,
                         "provider_confidence": selection.provider_confidence,
+                        "citations": selection.citations,
                     });
                     return self.category_response(driver, category, evidence);
                 }
@@ -688,6 +828,7 @@ impl Classifier for DecisionClassifier {
                     "selected_probability": selection.confidence,
                     "margin": selection.margin,
                     "provider_confidence": selection.provider_confidence,
+                    "citations": selection.citations,
                 });
                 driver.record_judgment(None, Some(evidence.clone()));
                 driver.set_evidence_if_empty(evidence);
@@ -708,7 +849,10 @@ impl Classifier for DecisionClassifier {
                 ));
             }
             let selection = match self
-                .bounded(judge, self.try_select_tier(decision, driver, judge))
+                .bounded(
+                    judge,
+                    self.try_select_tier(decision, &citation_context, driver, judge),
+                )
                 .await
             {
                 Ok(selection) => {
@@ -736,6 +880,7 @@ impl Classifier for DecisionClassifier {
                     "selected_probability": selection.confidence,
                     "margin": selection.margin,
                     "provider_confidence": selection.provider_confidence,
+                    "citations": selection.citations,
                 });
                 driver.record_judgment(None, Some(evidence.clone()));
                 driver.set_evidence_if_empty(evidence);
@@ -751,12 +896,13 @@ impl Classifier for DecisionClassifier {
                 "selected_choice": selection.selected,
                 "selected_probability": selection.confidence,
                 "margin": selection.margin,
+                "citations": selection.citations,
             });
             return self.category_response(driver, category, evidence);
         }
-        if let Some(CachedDecision::Score(score)) = cached {
+        if let Some(CachedDecision::Score(selection)) = cached {
             let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);
-            let raw_category = if score > cutoff {
+            let raw_category = if selection.score > cutoff {
                 Category::Capable
             } else {
                 Category::Efficient
@@ -766,8 +912,9 @@ impl Classifier for DecisionClassifier {
             let evidence = json!({
                 "source": "decision_cache",
                 "verdict": category.as_str(),
-                "capable_score": score,
+                "capable_score": selection.score,
                 "capable_threshold": cutoff,
+                "citations": selection.citations,
             });
             let selected = Score {
                 target: target.clone(),
@@ -792,13 +939,16 @@ impl Classifier for DecisionClassifier {
                 LlmClientError::General("decision judge cooling down".into()),
             ));
         }
-        let score = match self
-            .bounded(judge, self.try_score(decision, driver, judge))
+        let selection = match self
+            .bounded(
+                judge,
+                self.try_score(decision, &citation_context, driver, judge),
+            )
             .await
         {
-            Ok(score) => {
+            Ok(selection) => {
                 self.note_success(breaker_key);
-                score
+                selection
             }
             Err(error) if self.fail_open => {
                 self.note_failure(breaker_key);
@@ -815,10 +965,10 @@ impl Classifier for DecisionClassifier {
             }
         };
         if let Some(key) = cache_key {
-            self.cache_put(key, CachedDecision::Score(score));
+            self.cache_put(key, CachedDecision::Score(selection.clone()));
         }
         let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);
-        let raw_category = if score > cutoff {
+        let raw_category = if selection.score > cutoff {
             Category::Capable
         } else {
             Category::Efficient
@@ -828,8 +978,9 @@ impl Classifier for DecisionClassifier {
         let evidence = json!({
             "source": "decision_classifier",
             "verdict": category.as_str(),
-            "capable_score": score,
+            "capable_score": selection.score,
             "capable_threshold": cutoff,
+            "citations": selection.citations,
         });
         let selected = Score {
             target: target.clone(),
@@ -899,25 +1050,31 @@ impl DirectClassifier {
     async fn try_select(
         &self,
         decision: DecisionRequest,
+        context: &CitationContext<'_>,
         driver: &Driver,
         judge: &ModelId,
-    ) -> Result<&Category> {
+    ) -> Result<(&Category, Option<Vec<DecisionCitation>>)> {
         let response = driver.call_decision(decision, judge.clone()).await?;
-        let Some(DecisionValue::Choice { selected, .. }) =
-            response.answers.get(ROUTE).map(|answer| &answer.value)
-        else {
+        let answer = response
+            .answers
+            .get(ROUTE)
+            .ok_or_else(|| LibsyError::invalid_decision(judge.clone(), "missing route answer"))?;
+        let DecisionValue::Choice { selected, .. } = &answer.value else {
             return Err(LibsyError::invalid_decision(
                 judge.clone(),
                 "expected a route choice",
             ));
         };
-        self.config
+        let citations = validate_citations(answer.citations.as_deref(), context, judge)?;
+        let category = self
+            .config
             .options
             .iter()
             .find(|option| option.as_str() == selected)
             .ok_or_else(|| {
                 LibsyError::invalid_decision(judge.clone(), "route choice is not an option")
-            })
+            })?;
+        Ok((category, citations))
     }
 }
 
@@ -930,9 +1087,11 @@ impl Classifier for DirectClassifier {
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
         let judge = driver.first_model_for(&Category::Judge)?;
-        let decision = route_request(&self.input.messages(request), &self.question)?;
-        let category = match self.try_select(decision, driver, judge).await {
-            Ok(category) => category,
+        let messages = self.input.messages(request);
+        let decision = route_request(&messages, &self.question)?;
+        let context = CitationContext::from_messages(&messages);
+        let (category, citations) = match self.try_select(decision, &context, driver, judge).await {
+            Ok(selection) => selection,
             Err(error) if self.config.fail_open => {
                 return Ok(unavailable(
                     driver,
@@ -947,6 +1106,7 @@ impl Classifier for DirectClassifier {
             "source": "decision_classifier",
             "verdict": "direct",
             "selected": category.as_str(),
+            "citations": citations,
         });
         let selected = Score {
             target: driver.first_model_for(category)?.clone(),

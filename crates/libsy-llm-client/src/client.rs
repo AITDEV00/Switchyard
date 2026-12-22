@@ -16,9 +16,10 @@ use http::StatusCode;
 use reqwest::RequestBuilder;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::{Map, Value, json};
+use switchyard_libsy::is_shadow_credential_header;
 use switchyard_protocol::{
     LlmRequest, LlmResponse, LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, Metadata,
-    ModelId, Request, Response, RoutedLlmClient,
+    ModelId, Request, Response, RoutedLlmClient, ShadowCallOptions, ShadowCallResult,
 };
 use switchyard_translation::{TranslationError, WireFormat, decode_stream};
 use tokio::time::Instant;
@@ -142,6 +143,7 @@ pub struct TranslatingLlmClient {
     configs_by_target: HashMap<ModelId, ModelConfig>,
     client: reqwest::Client,
     forward_auth_client: reqwest::Client,
+    shadow_client: reqwest::Client,
     is_rate_limit_cooldown_enabled: bool,
     cooldown_epoch: Instant,
     // Milliseconds since cooldown_epoch. Each atomic is independent, so relaxed ordering suffices.
@@ -172,6 +174,8 @@ impl TranslatingLlmClient {
         // Forwarded credentials are sent only to the configured URL.
         let forward_auth_client =
             build_client(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))?;
+        let shadow_client =
+            build_client(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()))?;
         let configs_by_target = model_configs
             .iter()
             .map(|config| (config.target_name.clone(), config.clone()))
@@ -181,6 +185,7 @@ impl TranslatingLlmClient {
             configs_by_target,
             client,
             forward_auth_client,
+            shadow_client,
             is_rate_limit_cooldown_enabled: true,
             cooldown_epoch: Instant::now(),
             unavailable_until,
@@ -295,12 +300,15 @@ impl TranslatingLlmClient {
         llm_request.model = Some(self.provider_model(target_name).to_string());
         let http_response = self
             .send_encoded(
-                backend,
                 wire_format,
                 llm_request,
-                metadata.as_ref(),
-                target_name,
+                SendTarget {
+                    backend,
+                    target_name,
+                    metadata: metadata.as_ref(),
+                },
                 UpstreamEndpoint::Auxiliary(operation),
+                &SendMode::Normal,
             )
             .await?;
         let EncodedResponse::Buffered { body, .. } = http_response else {
@@ -326,20 +334,26 @@ impl TranslatingLlmClient {
     /// the model-bearing auxiliary operations, which return raw JSON.
     async fn send_encoded(
         &self,
-        backend: &Backend,
         wire_format: WireFormat,
         llm_request: LlmRequest,
-        metadata: Option<&Metadata>,
-        target_name: &ModelId,
+        target: SendTarget<'_>,
         endpoint: UpstreamEndpoint,
+        mode: &SendMode,
     ) -> Result<EncodedResponse> {
+        let SendTarget {
+            backend,
+            target_name,
+            metadata,
+        } = target;
         let cooldown = backend.failure_cooldown();
-        let unavailable_until =
-            if matches!(endpoint, UpstreamEndpoint::Completion) && !cooldown.is_zero() {
-                self.unavailable_until.get(target_name)
-            } else {
-                None
-            };
+        let unavailable_until = if matches!(mode, SendMode::Normal)
+            && matches!(endpoint, UpstreamEndpoint::Completion)
+            && !cooldown.is_zero()
+        {
+            self.unavailable_until.get(target_name)
+        } else {
+            None
+        };
         if let Some(until) = unavailable_until
             && until.load(Ordering::Relaxed) > duration_millis(self.cooldown_epoch.elapsed())
         {
@@ -402,8 +416,11 @@ impl TranslatingLlmClient {
                 llm_request.temporary_note_count,
             );
         }
-        if matches!(backend, Backend::OpenAiChat(_)) {
+        if matches!(backend, Backend::OpenAiChat(_)) && matches!(mode, SendMode::Normal) {
             ensure_openai_stream_usage(&mut body);
+        }
+        if matches!(mode, SendMode::Shadow(_)) {
+            prepare_shadow_body(&mut body, backend);
         }
         let streaming = endpoint.allows_streaming()
             && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -411,7 +428,17 @@ impl TranslatingLlmClient {
         record_gen_ai_request(&url, provider_model_id, streaming);
 
         let result = self
-            .send_with_retries(&url, backend, &body, metadata, target_name, streaming)
+            .send_with_retries(
+                &url,
+                &body,
+                SendTarget {
+                    backend,
+                    target_name,
+                    metadata,
+                },
+                streaming,
+                mode,
+            )
             .await;
         // Keep quota failures request-local when forwarding auth or returning 429 to callers.
         if let Some(until) = unavailable_until
@@ -431,24 +458,27 @@ impl TranslatingLlmClient {
     async fn send_with_retries(
         &self,
         url: &str,
-        backend: &Backend,
         body: &Value,
-        metadata: Option<&Metadata>,
-        target_name: &ModelId,
+        target: SendTarget<'_>,
         streaming: bool,
+        mode: &SendMode,
     ) -> Result<EncodedResponse> {
-        let max_retries = u64::from(backend.max_retries());
-        let max_attempts = max_retries
-            + 1
-            + u64::from(
-                matches!(backend, Backend::OpenAiChat(_))
-                    && body.get("chat_template_kwargs").is_some(),
-            );
+        let SendTarget {
+            backend,
+            target_name,
+            metadata,
+        } = target;
+        let (max_retries, timeout) = match mode {
+            SendMode::Normal => (u64::from(backend.max_retries()), backend.timeout()),
+            SendMode::Shadow(options) => (u64::from(options.max_retries), Some(options.timeout)),
+        };
+        let template_retry_allowed = matches!(mode, SendMode::Normal)
+            && matches!(backend, Backend::OpenAiChat(_))
+            && body.get("chat_template_kwargs").is_some();
+        let max_attempts = max_retries + 1 + u64::from(template_retry_allowed);
         let mut body = Cow::Borrowed(body);
         let mut template_retry = false;
-        let expires_at = backend
-            .timeout()
-            .map(|timeout| (tokio::time::sleep(timeout).deadline(), timeout));
+        let expires_at = timeout.map(|timeout| (tokio::time::sleep(timeout).deadline(), timeout));
         let deadline = async {
             match expires_at {
                 Some((at, timeout)) => {
@@ -493,7 +523,18 @@ impl TranslatingLlmClient {
                 }
                 result = async {
                     attempt_started = true;
-                    self.send_once(url, backend, body.as_ref(), metadata, target_name, streaming).await
+                    self.send_once(
+                        url,
+                        body.as_ref(),
+                        SendTarget {
+                            backend,
+                            target_name,
+                            metadata,
+                        },
+                        streaming,
+                        mode,
+                    )
+                    .await
                 }.instrument(span.clone()) => result,
             };
             // The retained handle updates this same attempt span with its outcome.
@@ -505,21 +546,36 @@ impl TranslatingLlmClient {
                     if attempt > 0 || template_retry {
                         metrics::record_retry_recovered();
                     }
-                    return Ok(match response {
+                    let attempts =
+                        u32::try_from(attempt + 1 + u64::from(template_retry)).unwrap_or(u32::MAX);
+                    let response = match response {
                         EncodedResponse::Streaming {
                             status,
                             chunks,
                             upstream_headers,
+                            ..
                         } => EncodedResponse::Streaming {
                             status,
                             chunks: stream_with_deadline(chunks, expires_at),
                             upstream_headers,
+                            attempts,
                         },
-                        buffered => buffered,
-                    });
+                        EncodedResponse::Buffered {
+                            status,
+                            body,
+                            upstream_headers,
+                            ..
+                        } => EncodedResponse::Buffered {
+                            status,
+                            body,
+                            upstream_headers,
+                            attempts,
+                        },
+                    };
+                    return Ok(response);
                 }
                 Err(failure) => {
-                    let retry_without_template = matches!(backend, Backend::OpenAiChat(_))
+                    let retry_without_template = template_retry_allowed
                         && body.get("chat_template_kwargs")
                             == Some(&json!({"enable_thinking": false}))
                         && rejects_template_options(&failure.error);
@@ -561,20 +617,42 @@ impl TranslatingLlmClient {
     async fn send_once(
         &self,
         url: &str,
-        backend: &Backend,
         body: &Value,
-        metadata: Option<&Metadata>,
-        target_name: &ModelId,
+        target: SendTarget<'_>,
         streaming: bool,
+        mode: &SendMode,
     ) -> std::result::Result<EncodedResponse, AttemptFailure> {
-        let client = if backend.is_forwarding_auth() {
-            &self.forward_auth_client
-        } else {
-            &self.client
+        let SendTarget {
+            backend,
+            target_name,
+            metadata,
+        } = target;
+        let client = match mode {
+            SendMode::Normal if backend.is_forwarding_auth() => &self.forward_auth_client,
+            SendMode::Normal => &self.client,
+            SendMode::Shadow(_) => &self.shadow_client,
         };
         let builder = client.post(url).json(body);
-        let builder = forward_metadata_headers(builder, metadata, backend);
-        let builder = backend.apply_forwarded_auth(builder, metadata);
+        let builder = match mode {
+            SendMode::Normal => {
+                let builder = forward_metadata_headers(builder, metadata, backend);
+                backend.apply_forwarded_auth(builder, metadata)
+            }
+            SendMode::Shadow(options) => {
+                if backend.is_forwarding_auth() {
+                    return Err(AttemptFailure {
+                        error: LlmClientError::Configuration {
+                            message: format!(
+                                "model {target_name:?} cannot be used for shadow calls because it forwards caller credentials"
+                            ),
+                        },
+                        status: None,
+                        retry_after: None,
+                    });
+                }
+                forward_shadow_headers(builder, metadata, &options.forward_headers, backend)
+            }
+        };
         let builder = apply_extra_headers(builder, backend);
         let builder = backend.apply_auth(builder);
 
@@ -617,40 +695,61 @@ impl TranslatingLlmClient {
                     status: status.as_u16(),
                     chunks,
                     upstream_headers,
+                    attempts: 1,
                 });
             }
             let upstream_headers = response.headers().clone();
-            let body = match response.bytes().await {
+            let body = match mode {
+                SendMode::Normal => response
+                    .bytes()
+                    .await
+                    .map(|body| body.to_vec())
+                    .map_err(convert_reqwest_error),
+                SendMode::Shadow(options) => {
+                    read_bounded_body(response, options.max_response_bytes).await
+                }
+            };
+            let body = match body {
                 Ok(body) => body,
                 Err(error) => {
                     metrics::record_upstream_attempt(None);
                     return Err(AttemptFailure {
-                        error: convert_reqwest_error(error),
+                        error,
                         status: Some(status),
                         retry_after: None,
                     });
                 }
             };
             metrics::record_upstream_attempt(Some(status.as_u16()));
-            crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
+            if matches!(mode, SendMode::Normal) {
+                crate::payload_capture::record("response", || String::from_utf8_lossy(&body));
+            }
             return Ok(EncodedResponse::Buffered {
                 status: status.as_u16(),
-                body: body.to_vec(),
+                body,
                 upstream_headers,
+                attempts: 1,
             });
         }
 
         let retry_after = retry_after_delay(response.headers());
         let headers = Box::new(response.headers().clone());
-        let body = match response.text().await {
-            Ok(body) => body,
-            Err(error) => {
-                metrics::record_upstream_attempt(None);
-                return Err(AttemptFailure {
-                    error: convert_reqwest_error(error),
-                    status: Some(status),
-                    retry_after,
-                });
+        let body = match mode {
+            SendMode::Normal => match response.text().await {
+                Ok(body) => body,
+                Err(error) => {
+                    metrics::record_upstream_attempt(None);
+                    return Err(AttemptFailure {
+                        error: convert_reqwest_error(error),
+                        status: Some(status),
+                        retry_after,
+                    });
+                }
+            },
+            SendMode::Shadow(options) => {
+                read_bounded_error_text(response, options.max_response_bytes.min(8 * 1024))
+                    .await
+                    .unwrap_or_default()
             }
         };
         let body = redact_forwarded_headers(body, metadata, backend.is_forwarding_auth());
@@ -683,15 +782,46 @@ impl TranslatingLlmClient {
         request: Request,
         target_name: Option<&ModelId>,
     ) -> Result<Response> {
+        self.call_with_mode(request, target_name, SendMode::Normal)
+            .await
+            .map(|output| output.response)
+    }
+
+    /// Calls a shadow target under the configured transport bounds.
+    pub async fn call_shadow(
+        &self,
+        request: Request,
+        options: ShadowCallOptions,
+    ) -> Result<ShadowCallResult> {
+        let output = self
+            .call_with_mode(request, None, SendMode::Shadow(options))
+            .await?;
+        Ok(ShadowCallResult {
+            response: output.response,
+            attempts: output.attempts,
+            status_code: output.status_code,
+            response_bytes: output.response_bytes,
+        })
+    }
+
+    async fn call_with_mode(
+        &self,
+        request: Request,
+        target_name: Option<&ModelId>,
+        mode: SendMode,
+    ) -> Result<ClientCallOutput> {
         let Request {
             mut llm_request,
             metadata,
             ..
         } = request;
+        if matches!(mode, SendMode::Shadow(_)) {
+            llm_request.stream = false;
+        }
 
         let selected_target = target_name
             .cloned()
-            .or_else(|| llm_request.model.map(ModelId::from))
+            .or_else(|| llm_request.model.clone().map(ModelId::from))
             .ok_or_else(|| LlmClientError::InvalidRequest {
                 message: "no model given".to_string(),
             })?;
@@ -713,29 +843,44 @@ impl TranslatingLlmClient {
                     "model {selected_target:?} has no backend for format {wire_format}"
                 ),
             })?;
+        if matches!(mode, SendMode::Shadow(_)) && backend.is_forwarding_auth() {
+            return Err(LlmClientError::Configuration {
+                message: format!(
+                    "model {selected_target:?} cannot be used for shadow calls because it forwards caller credentials"
+                ),
+            });
+        }
 
         let http_response = self
             .send_encoded(
-                backend,
                 wire_format,
                 llm_request,
-                metadata.as_ref(),
-                &selected_target,
+                SendTarget {
+                    backend,
+                    target_name: &selected_target,
+                    metadata: metadata.as_ref(),
+                },
                 UpstreamEndpoint::Completion,
+                &mode,
             )
             .await?;
+        let attempts = http_response.attempts();
+        let status_code = http_response.status();
 
-        let (llm_response, upstream_headers) = match http_response {
+        let (llm_response, upstream_headers, response_bytes) = match http_response {
             EncodedResponse::Streaming {
                 chunks,
                 upstream_headers,
-                ..
-            } => (LlmResponse::Stream(chunks), upstream_headers),
+                attempts: _,
+                status: _,
+            } => (LlmResponse::Stream(chunks), upstream_headers, 0),
             EncodedResponse::Buffered {
                 body,
                 upstream_headers,
-                ..
+                attempts: _,
+                status: _,
             } => {
+                let response_bytes = body.len();
                 let body = serde_json::from_slice::<Value>(&body).map_err(|error| {
                     LlmClientError::ResponseTranslation(format!("invalid upstream JSON: {error}"))
                 })?;
@@ -766,14 +911,19 @@ impl TranslatingLlmClient {
                         .and_then(|value| value.trim().parse::<f64>().ok())
                         .filter(|usd| usd.is_finite() && *usd >= 0.0);
                 }
-                (LlmResponse::Agg(agg), upstream_headers)
+                (LlmResponse::Agg(agg), upstream_headers, response_bytes)
             }
         };
 
-        Ok(Response {
-            llm_response,
-            metadata,
-            upstream_headers,
+        Ok(ClientCallOutput {
+            response: Response {
+                llm_response,
+                metadata,
+                upstream_headers,
+            },
+            attempts,
+            status_code,
+            response_bytes,
         })
     }
 }
@@ -786,6 +936,14 @@ impl RoutedLlmClient for TranslatingLlmClient {
 
     async fn call(&self, request: Request) -> Result<Response> {
         self.call_rewrite_model(request, None).await
+    }
+
+    async fn call_shadow(
+        &self,
+        request: Request,
+        options: ShadowCallOptions,
+    ) -> Result<ShadowCallResult> {
+        TranslatingLlmClient::call_shadow(self, request, options).await
     }
 }
 
@@ -808,16 +966,38 @@ impl UpstreamEndpoint {
     }
 }
 
+#[derive(Clone)]
+enum SendMode {
+    Normal,
+    Shadow(ShadowCallOptions),
+}
+
+#[derive(Clone, Copy)]
+struct SendTarget<'a> {
+    backend: &'a Backend,
+    target_name: &'a ModelId,
+    metadata: Option<&'a Metadata>,
+}
+
+struct ClientCallOutput {
+    response: Response,
+    attempts: u32,
+    status_code: u16,
+    response_bytes: usize,
+}
+
 enum EncodedResponse {
     Buffered {
         status: u16,
         body: Vec<u8>,
         upstream_headers: HeaderMap,
+        attempts: u32,
     },
     Streaming {
         status: u16,
         chunks: LlmResponseStream,
         upstream_headers: HeaderMap,
+        attempts: u32,
     },
 }
 
@@ -826,6 +1006,13 @@ impl EncodedResponse {
         match self {
             EncodedResponse::Buffered { status, .. }
             | EncodedResponse::Streaming { status, .. } => *status,
+        }
+    }
+
+    fn attempts(&self) -> u32 {
+        match self {
+            EncodedResponse::Buffered { attempts, .. }
+            | EncodedResponse::Streaming { attempts, .. } => *attempts,
         }
     }
 }
@@ -1006,6 +1193,85 @@ pub(crate) fn convert_reqwest_error(error: reqwest::Error) -> LlmClientError {
             source: Box::new(error),
         }
     }
+}
+
+fn prepare_shadow_body(body: &mut Value, backend: &Backend) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    object.remove("stream");
+    object.remove("stream_options");
+    object.remove("previous_response_id");
+    object.remove("conversation");
+    if matches!(backend, Backend::OpenAiResponses(_)) {
+        object.insert("store".to_string(), Value::Bool(false));
+    }
+}
+
+fn forward_shadow_headers(
+    builder: RequestBuilder,
+    metadata: Option<&Metadata>,
+    allowed: &[String],
+    backend: &Backend,
+) -> RequestBuilder {
+    let Some(headers) = metadata.and_then(|metadata| metadata.http_headers.as_ref()) else {
+        return builder;
+    };
+    let mut forwarded = HeaderMap::new();
+    for (name, value) in headers {
+        let header_name = name.as_str();
+        if is_shadow_credential_header(header_name)
+            || is_non_forwardable_header(header_name, headers)
+            || backend.is_provider_owned_header(header_name)
+        {
+            continue;
+        }
+        if allowed
+            .iter()
+            .any(|allowed| header_name.eq_ignore_ascii_case(allowed))
+        {
+            forwarded.append(name, value.clone());
+        }
+    }
+    builder.headers(forwarded)
+}
+
+async fn read_bounded_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(LlmClientError::ResponseTooLarge { limit });
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(convert_reqwest_error)?;
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(LlmClientError::ResponseTooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn read_bounded_error_text(response: reqwest::Response, limit: usize) -> Result<String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Ok(String::new());
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(convert_reqwest_error)?;
+        if body.len().saturating_add(chunk.len()) > limit {
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 // Forwards safe metadata headers, or all application headers when forwarding auth.

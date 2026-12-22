@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use switchyard_protocol::{Category, Request};
 
+use super::shadow::is_shadow_credential_header;
 use crate::algorithms::util::request_facts::RequestCapabilityFacts;
 use crate::{LibsyError, Result};
 
@@ -15,6 +16,13 @@ pub const TIER_ID_MAX_CHARS: usize = 64;
 pub const MAX_SOFT_CAPABILITIES: usize = 32;
 pub const POLICY_CONFIG_VERSION: u32 = 1;
 pub const MAX_CANDIDATES: usize = 16;
+pub const MAX_SHADOW_CONCURRENCY: usize = 64;
+pub const MAX_SHADOW_QUEUE_DEPTH: usize = 1024;
+pub const MAX_SHADOW_TIMEOUT_MS: u64 = 300_000;
+pub const MAX_SHADOW_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SHADOW_RETRIES: u32 = 3;
+pub const MAX_SHADOW_CAPTURE_BYTES: usize = 8 * 1024;
+pub const MAX_SHADOW_FORWARD_HEADERS: usize = 16;
 
 /// Whether a policy decision is served, recorded only, or disabled.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -40,6 +48,154 @@ impl StageCascadePolicyMode {
     }
 }
 
+/// Bounds for bounded background shadow execution in shadow policy mode.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StageCascadeShadowConfig {
+    /// Fraction of eligible proposals to shadow, in `[0, 1]`.
+    pub sample_rate: f64,
+    /// In-flight shadow calls allowed per route.
+    pub max_concurrency: usize,
+    /// Calls waiting for a concurrency slot before queueing drops are recorded.
+    pub max_queue_depth: usize,
+    /// Deadline for queue wait plus execution, retries included.
+    pub timeout_ms: u64,
+    /// Largest shadow response body read.
+    pub max_response_bytes: usize,
+    /// Extra attempts after the first shadow request.
+    pub max_retries: u32,
+    /// Whether a bounded excerpt of the shadow response text is captured.
+    pub capture_response_body: bool,
+    /// Excerpt length bound when capture is enabled.
+    pub max_capture_bytes: usize,
+    /// Request header names allowed to reach the shadow backend.
+    pub forward_headers: Vec<String>,
+}
+
+impl Default for StageCascadeShadowConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 1.0,
+            max_concurrency: 2,
+            max_queue_depth: 8,
+            timeout_ms: 30_000,
+            max_response_bytes: 1_048_576,
+            max_retries: 0,
+            capture_response_body: false,
+            max_capture_bytes: 4096,
+            forward_headers: Vec::new(),
+        }
+    }
+}
+
+impl StageCascadeShadowConfig {
+    /// Duration for queue wait plus execution, retries included.
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeout_ms)
+    }
+
+    /// Validates sampling, resource bounds, and header allowlist entries.
+    pub fn validate(&self) -> Result<()> {
+        if !self.sample_rate.is_finite() || !(0.0..=1.0).contains(&self.sample_rate) {
+            return Err(LibsyError::AlgorithmError {
+                message: "stage cascade shadow sample_rate must be between 0 and 1".into(),
+            });
+        }
+        if !(1..=MAX_SHADOW_CONCURRENCY).contains(&self.max_concurrency) {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade shadow max_concurrency must be between 1 and {MAX_SHADOW_CONCURRENCY}"
+                ),
+            });
+        }
+        if self.max_queue_depth > MAX_SHADOW_QUEUE_DEPTH {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade shadow max_queue_depth must be at most {MAX_SHADOW_QUEUE_DEPTH}"
+                ),
+            });
+        }
+        if self.timeout_ms == 0 || self.timeout_ms > MAX_SHADOW_TIMEOUT_MS {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade shadow timeout_ms must be between 1 and {MAX_SHADOW_TIMEOUT_MS}"
+                ),
+            });
+        }
+        if self.max_response_bytes == 0 || self.max_response_bytes > MAX_SHADOW_RESPONSE_BYTES {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade shadow max_response_bytes must be between 1 and {MAX_SHADOW_RESPONSE_BYTES}"
+                ),
+            });
+        }
+        if self.max_retries > MAX_SHADOW_RETRIES {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade shadow max_retries must be at most {MAX_SHADOW_RETRIES}"
+                ),
+            });
+        }
+        if self.max_capture_bytes == 0 || self.max_capture_bytes > MAX_SHADOW_CAPTURE_BYTES {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade shadow max_capture_bytes must be between 1 and {MAX_SHADOW_CAPTURE_BYTES}"
+                ),
+            });
+        }
+        if self.forward_headers.len() > MAX_SHADOW_FORWARD_HEADERS {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade shadow forwards at most {MAX_SHADOW_FORWARD_HEADERS} headers"
+                ),
+            });
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &self.forward_headers {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.len() != name.len() {
+                return Err(LibsyError::AlgorithmError {
+                    message: "stage cascade shadow forward_headers must be non-empty and have no surrounding whitespace".into(),
+                });
+            }
+            if http::header::HeaderName::from_bytes(trimmed.as_bytes()).is_err() {
+                return Err(LibsyError::AlgorithmError {
+                    message: format!("invalid stage cascade shadow forward header name: {name}"),
+                });
+            }
+            if is_shadow_credential_header(trimmed) {
+                return Err(LibsyError::AlgorithmError {
+                    message: format!(
+                        "stage cascade shadow forward_headers cannot include credential header {name}"
+                    ),
+                });
+            }
+            if !seen.insert(trimmed.to_ascii_lowercase()) {
+                return Err(LibsyError::AlgorithmError {
+                    message: format!("duplicate stage cascade shadow forward header: {name}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Stable representation included in the policy fingerprint.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "s{:.4}:c{}:q{}:t{}:b{}:r{}:k{}:m{}:h{}",
+            self.sample_rate,
+            self.max_concurrency,
+            self.max_queue_depth,
+            self.timeout_ms,
+            self.max_response_bytes,
+            self.max_retries,
+            self.capture_response_body,
+            self.max_capture_bytes,
+            self.forward_headers.join(",")
+        )
+    }
+}
+
 /// Versioned typed policy for the stage cascade governor.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -58,6 +214,8 @@ pub struct StageCascadePolicyConfig {
     pub max_escalations_per_minute: u32,
     /// Observe, shadow, or enforce policy decisions.
     pub mode: StageCascadePolicyMode,
+    /// Bounds for background shadow execution when `mode` is `shadow`.
+    pub shadow: Option<StageCascadeShadowConfig>,
 }
 
 impl Default for StageCascadePolicyConfig {
@@ -70,6 +228,7 @@ impl Default for StageCascadePolicyConfig {
             max_candidates: 8,
             max_escalations_per_minute: 16,
             mode: StageCascadePolicyMode::Enforce,
+            shadow: None,
         }
     }
 }
@@ -114,20 +273,26 @@ impl StageCascadePolicyConfig {
                     .into(),
             });
         }
+        if let Some(shadow) = &self.shadow {
+            shadow.validate()?;
+        }
         Ok(())
     }
 
     /// Stable representation included in decision and cache context.
     pub fn fingerprint(&self) -> String {
         format!(
-            "v{}:r{}:a{}:s{}:c{}:e{}:{:?}",
+            "v{}:r{}:a{}:s{}:c{}:e{}:{:?}:{}",
             self.version,
             self.min_recovery_streak,
             self.max_switches_per_agent,
             self.max_switches_per_session,
             self.max_candidates,
             self.max_escalations_per_minute,
-            self.mode
+            self.mode,
+            self.shadow
+                .as_ref()
+                .map_or_else(|| "none".to_string(), StageCascadeShadowConfig::fingerprint)
         )
     }
 }

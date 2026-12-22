@@ -145,7 +145,9 @@ impl FallThrough {
             Some(state) => {
                 let mut state = state.lock().await;
                 let (score, served) = self.route(&mut state, &driver, &mut request).await?;
-                (score, served, std::mem::take(&mut state.target_prompts))
+                let prompts = std::mem::take(&mut state.target_prompts);
+                driver.set_state(state.clone());
+                (score, served, prompts)
             }
             None => {
                 let mut state = driver.take_state();

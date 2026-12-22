@@ -6,6 +6,8 @@
 //! Hosts implement these traits to perform model calls. Keeping the contracts here
 //! lets clients depend on the protocol without pulling in libsy's orchestration.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use thiserror::Error;
 
@@ -38,6 +40,13 @@ pub enum LlmClientError {
     /// Decoding or encoding the response failed in the translation engine.
     #[error("response translation failed: {0}")]
     ResponseTranslation(String),
+
+    /// The upstream response exceeded the caller's byte limit.
+    #[error("upstream response exceeded the {limit}-byte limit")]
+    ResponseTooLarge {
+        /// Maximum response bytes the caller allowed.
+        limit: usize,
+    },
 
     /// The client is not configured to serve the selected target.
     #[error("client configuration error: {message}")]
@@ -194,6 +203,45 @@ impl RoutingFallbackReason {
     }
 }
 
+/// Bounds and header allowlist for a background shadow model call.
+///
+/// A shadow call uses only its target backend's configured credentials, forwards
+/// only headers named here, rejects redirects, and never streams.
+#[derive(Clone, Debug)]
+pub struct ShadowCallOptions {
+    /// Extra attempts after the first request.
+    pub max_retries: u32,
+    /// Largest response body read from the upstream.
+    pub max_response_bytes: usize,
+    /// Deadline shared by the whole call, retries included.
+    pub timeout: Duration,
+    /// Request header names allowed to reach the shadow backend.
+    pub forward_headers: Vec<String>,
+}
+
+impl Default for ShadowCallOptions {
+    fn default() -> Self {
+        Self {
+            max_retries: 0,
+            max_response_bytes: 1_048_576,
+            timeout: Duration::from_secs(30),
+            forward_headers: Vec::new(),
+        }
+    }
+}
+
+/// Result of a completed shadow model call with bounded transport metadata.
+pub struct ShadowCallResult {
+    /// Buffered model response.
+    pub response: Response,
+    /// HTTP attempts made, including the first.
+    pub attempts: u32,
+    /// HTTP status code from the successful attempt.
+    pub status_code: u16,
+    /// Number of upstream response body bytes read.
+    pub response_bytes: usize,
+}
+
 /// Performs the actual model call for a target. This is the one piece of I/O the
 /// library does not own — a host implements it over its own transport (HTTP SDK,
 /// in-process model, mock). It serves a call the stream consumer chose not to
@@ -213,6 +261,27 @@ pub trait RoutedLlmClient: Send + Sync {
 
     /// Make a request
     async fn call(&self, request: Request) -> Result<Response, LlmClientError>;
+
+    /// Make a bounded, isolated shadow call.
+    ///
+    /// Implementations must not forward caller credentials or application headers
+    /// except those listed in `options.forward_headers`, must reject redirects,
+    /// and must never stream. The default implementation delegates to [`Self::call`]
+    /// for hosts that own transport isolation themselves.
+    async fn call_shadow(
+        &self,
+        request: Request,
+        options: ShadowCallOptions,
+    ) -> Result<ShadowCallResult, LlmClientError> {
+        let _ = options;
+        let response = self.call(request).await?;
+        Ok(ShadowCallResult {
+            response,
+            attempts: 1,
+            status_code: 200,
+            response_bytes: 0,
+        })
+    }
 }
 
 /// Serves typed decision calls over a host-owned transport.
