@@ -212,6 +212,16 @@ impl SessionLedgerStore {
         }
     }
 
+    pub fn remove(&self, request: &Request) {
+        let Some(key) = scoped_key(request) else {
+            return;
+        };
+        self.entries.lock().remove(&key);
+        if let Some(session_key) = session_scoped_key(request) {
+            self.session_switches.lock().remove(&session_key);
+        }
+    }
+
     pub fn peek(&self, request: &Request, tier: &str) -> LedgerSnapshot {
         let Some(key) = scoped_key(request) else {
             return LedgerSnapshot {

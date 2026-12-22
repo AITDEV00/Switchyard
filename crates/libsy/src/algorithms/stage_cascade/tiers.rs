@@ -563,6 +563,14 @@ impl Processor for TierStageClassifier {
             {
                 self.set_hold(state, tier);
             }
+            if request
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.session_final)
+                == Some(true)
+            {
+                self.ledger.remove(request);
+            }
         }
         Ok(())
     }

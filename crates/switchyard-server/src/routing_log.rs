@@ -23,6 +23,7 @@ const LEGACY_SESSION_ID_HEADER: &str = "proxy_x_session_id";
 const ORIGIN_HEADER: &str = "x-switchyard-origin";
 const TASK_HEADER: &str = "x-switchyard-intake-task";
 const TRIAL_ID_HEADER: &str = "x-switchyard-trial-id";
+const MAX_SNAPSHOT_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Append-only writer for one routing JSONL file.
 pub(crate) struct RoutingLog {
@@ -129,6 +130,11 @@ pub(crate) fn snapshot(
     path: &Path,
     session_id: &str,
 ) -> std::io::Result<Option<SessionStatsSnapshot>> {
+    if fs::metadata(path)?.len() > MAX_SNAPSHOT_LOG_BYTES {
+        return Err(std::io::Error::other(
+            "routing log exceeds the bounded snapshot size",
+        ));
+    }
     let mut reader = BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
     let mut line = Vec::new();
     let mut snapshot = SessionStatsSnapshot {

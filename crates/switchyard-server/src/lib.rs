@@ -1631,8 +1631,37 @@ struct SessionStatsQuery {
 // Huge files will crash the demo server.
 async fn get_session_stats(
     State(state): State<ServerState>,
+    headers: axum::http::HeaderMap,
     query: std::result::Result<Query<SessionStatsQuery>, QueryRejection>,
 ) -> Response {
+    if std::env::var("SWITCHYARD_DISABLE_SESSION_STATS")
+        .ok()
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "session stats are disabled",
+            "permission_error",
+            "session_stats_disabled",
+        );
+    }
+    if let Ok(expected) = std::env::var("SWITCHYARD_SESSION_STATS_TOKEN")
+        && !expected.is_empty()
+    {
+        let authorized = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
+        if !authorized {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "session stats require an authorized bearer token",
+                "authentication_error",
+                "session_stats_unauthorized",
+            );
+        }
+    }
     let Query(query) = match query {
         Ok(query) => query,
         Err(error) => {
@@ -1668,6 +1697,18 @@ async fn get_session_stats(
         ),
         Err(error) => server_error(format!("failed to read routing log: {error}")),
     }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |accumulator, (left, right)| {
+            accumulator | (left ^ right)
+        })
+        == 0
 }
 
 async fn health() -> Json<Value> {
