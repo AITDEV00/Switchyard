@@ -164,6 +164,31 @@ impl SessionLedgerStore {
         }
     }
 
+    pub fn peek(&self, request: &Request, tier: &str) -> LedgerSnapshot {
+        let Some(key) = scoped_key(request) else {
+            return LedgerSnapshot {
+                tier: Some(tier.to_string()),
+                ..LedgerSnapshot::default()
+            };
+        };
+        let entries = self.entries.lock();
+        let Some(ledger) = entries.get(&key) else {
+            return LedgerSnapshot {
+                tier: Some(tier.to_string()),
+                ..LedgerSnapshot::default()
+            };
+        };
+        LedgerSnapshot {
+            tier: ledger.tier.clone(),
+            rounds_in_tier: ledger.rounds_in_tier,
+            progress_streak: ledger.progress_streak,
+            recovery_streak: ledger.recovery_streak,
+            regression_streak: ledger.regression_streak,
+            continuity_known: ledger.continuity_known,
+            last_outcome: ledger.last_outcome,
+        }
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.lock().len()

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::ledger::{SessionLedgerStore, classify_tool_signals};
+use super::observe::{DecisionObservation, ObservationEmitter};
 use super::plan::{StageCascadePlan, StageTierPlan};
 use crate::algorithms::fall_through::FallThrough;
 use crate::algorithms::llm_class::{LlmClassifierConfig, LlmTaskClassifier};
@@ -24,6 +25,7 @@ use crate::{LibsyError, Result};
 use switchyard_protocol::{Request, Response};
 
 const CURRENT_TIER_KEY: &str = "stage_tier_current";
+const SOURCE_KEY: &str = "stage_tier_source";
 const HOLD_PREFIX: &str = "stage_tier_hold:";
 
 fn hold_key(id: &str) -> String {
@@ -71,7 +73,7 @@ impl Classifier for TierEligibilityGate {
                     message: "request does not match any eligible stage cascade tier".into(),
                 });
             };
-            return self.choose(driver, tier, "hard_forced");
+            return self.choose(state, driver, tier, "hard_forced");
         }
         let default = self.plan.default_for_request(request)?;
         let has_constraint = self
@@ -91,17 +93,22 @@ impl Classifier for TierEligibilityGate {
                 .copied()
                 .unwrap_or(default)
         };
-        self.choose(driver, chosen, "modality_eligibility")
+        self.choose(state, driver, chosen, "modality_eligibility")
     }
 }
 
 impl TierEligibilityGate {
     fn choose(
         &self,
+        state: &mut State,
         driver: &Driver,
         tier: &StageTierPlan,
         source: &str,
     ) -> Result<(Classification, Option<Response>)> {
+        state.extra.insert(
+            SOURCE_KEY.to_string(),
+            StateValue::String(source.to_string()),
+        );
         let target = driver.first_model_for(&tier.category)?.clone();
         record_routing_decision(DecisionSource::Override, driver.provider_model(&target));
         let evidence = serde_json::json!({
@@ -127,6 +134,7 @@ struct TierStageClassifier {
     confidence_threshold: f64,
     capable_hold_turns: i64,
     ledger: Arc<SessionLedgerStore>,
+    observer: Option<Arc<ObservationEmitter>>,
 }
 
 impl TierStageClassifier {
@@ -135,6 +143,7 @@ impl TierStageClassifier {
         mode: PickerMode,
         confidence_threshold: f64,
         capable_hold_turns: i64,
+        observer: Option<Arc<ObservationEmitter>>,
     ) -> Self {
         Self {
             plan,
@@ -142,6 +151,7 @@ impl TierStageClassifier {
             confidence_threshold,
             capable_hold_turns,
             ledger: Arc::new(SessionLedgerStore::default()),
+            observer,
         }
     }
 
@@ -239,7 +249,7 @@ impl TierStageClassifier {
                 } else {
                     default
                 };
-            return self.resolved(driver, selected, DecisionSource::NoSignal, None);
+            return self.resolved(state, driver, selected, DecisionSource::NoSignal, None);
         };
         let outcome = pick_tier(&signal, self.mode, self.confidence_threshold);
         match outcome {
@@ -290,18 +300,23 @@ impl TierStageClassifier {
                 } else {
                     (proposed, source)
                 };
-                self.resolved(driver, selected, source, confidence)
+                self.resolved(state, driver, selected, source, confidence)
             }
         }
     }
 
     fn resolved(
         &self,
+        state: &mut State,
         driver: &Driver,
         tier: &StageTierPlan,
         source: DecisionSource,
         confidence: Option<f64>,
     ) -> Result<(Classification, Option<Response>)> {
+        state.extra.insert(
+            SOURCE_KEY.to_string(),
+            StateValue::String(source.as_str().to_string()),
+        );
         let target = driver.first_model_for(&tier.category)?.clone();
         record_routing_decision(source, driver.provider_model(&target));
         let mut evidence = serde_json::json!({
@@ -328,11 +343,56 @@ impl TierStageClassifier {
 impl Processor for TierStageClassifier {
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
         if let Event::Decision {
+            request,
+            selected_model_id,
             category: Some(category),
+            driver,
             ..
         } = event
             && let Some(tier) = self.plan.tier_for_category(&category)
         {
+            let previous = state
+                .extra
+                .get(CURRENT_TIER_KEY)
+                .and_then(|value| match value {
+                    StateValue::String(id) => Some(id.clone()),
+                    _ => None,
+                });
+            if let Some(observer) = &self.observer {
+                let source = state
+                    .extra
+                    .get(SOURCE_KEY)
+                    .and_then(|value| match value {
+                        StateValue::String(source) => Some(source.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "fall_open".to_string());
+                let observation = classify_tool_signals(state.tool_signals.as_ref());
+                let ledger = self.ledger.peek(request, &tier.id);
+                let candidates = self
+                    .plan
+                    .eligible_for_request(request, false)
+                    .into_iter()
+                    .map(|tier| tier.id.as_str())
+                    .collect::<Vec<_>>();
+                observer.emit_decision(
+                    request,
+                    &DecisionObservation {
+                        plan_fingerprint: &self.plan.fingerprint,
+                        source: &source,
+                        selected_tier: &tier.id,
+                        selected_rank: tier.rank,
+                        category: tier.category.as_str(),
+                        provider_model: driver.provider_model(selected_model_id).as_str(),
+                        confidence: None,
+                        prior_tier: previous.as_deref(),
+                        candidates,
+                        outcome: observation.class,
+                        rounds_in_tier: ledger.rounds_in_tier,
+                        recovery_ready: ledger.recovery_ready(),
+                    },
+                );
+            }
             let previous = state
                 .extra
                 .insert(
@@ -394,10 +454,14 @@ struct TierFallOpen {
 impl Classifier for TierFallOpen {
     async fn score(
         &self,
-        _state: &mut State,
+        state: &mut State,
         request: &mut Request,
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
+        state.extra.insert(
+            SOURCE_KEY.to_string(),
+            StateValue::String("fall_open".to_string()),
+        );
         let tier = self.plan.default_for_request(request)?;
         let target = driver.first_model_for(&tier.category)?.clone();
         driver.set_evidence_if_empty(serde_json::json!({
@@ -436,6 +500,10 @@ impl Classifier for JudgeStamp {
         let driver = scoped.as_ref().unwrap_or(driver);
         let (classification, served) = self.inner.score(state, request, driver).await?;
         if let Some(winner) = classification.argmax(false)? {
+            state.extra.insert(
+                SOURCE_KEY.to_string(),
+                StateValue::String("llm_classifier".to_string()),
+            );
             record_routing_decision(
                 DecisionSource::LlmClassifier,
                 driver.provider_model(&winner.target),
@@ -476,11 +544,13 @@ pub(crate) fn build_tiered_route(config: StageRouterConfig) -> Result<FallThroug
             .unwrap_or(crate::algorithms::util::tool_signals::DEFAULT_RECENT_WINDOW),
         tool_semantics: config.tool_semantics,
     };
+    let observer = ObservationEmitter::from_env();
     let classifier = Arc::new(TierStageClassifier::new(
         Arc::new(plan.clone()),
         config.mode,
         config.confidence_threshold,
         config.capable_hold_turns,
+        observer,
     ));
     let mut route = FallThrough::new_with_state()
         .with_name("stage_cascade")

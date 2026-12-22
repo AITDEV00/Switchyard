@@ -32,6 +32,7 @@ use async_trait::async_trait;
 
 pub mod eligibility;
 pub mod ledger;
+pub mod observe;
 pub mod plan;
 mod tiers;
 
