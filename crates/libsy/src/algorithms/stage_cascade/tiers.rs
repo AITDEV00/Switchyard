@@ -34,6 +34,8 @@ const SOURCE_KEY: &str = "stage_tier_source";
 const LAST_DECISION_CONTEXT_KEY: &str = "stage_tier_decision_context";
 const PROPOSED_TIER_KEY: &str = "stage_tier_proposed";
 const LAST_DECISION_COMPLETED_KEY: &str = "stage_tier_decision_completed";
+const JUDGE_CALLED_KEY: &str = "stage_tier_judge_called";
+const CONFIDENCE_KEY: &str = "stage_tier_confidence";
 pub const DECISION_ID_STATE_KEY: &str = "stage_cascade_decision_id";
 const HOLD_PREFIX: &str = "stage_tier_hold:";
 
@@ -481,6 +483,13 @@ impl TierStageClassifier {
         if let Some(confidence) = confidence {
             evidence["confidence"] = serde_json::json!(confidence);
         }
+        match confidence {
+            Some(confidence) => state.extra.insert(
+                CONFIDENCE_KEY.to_string(),
+                StateValue::String(format!("{confidence:.6}")),
+            ),
+            None => state.extra.remove(CONFIDENCE_KEY),
+        };
         driver.set_evidence(evidence);
         Ok((
             Classification::Scores(vec![Score {
@@ -524,6 +533,14 @@ impl Processor for TierStageClassifier {
                     StateValue::String(tier) => Some(tier.clone()),
                     _ => None,
                 });
+            let judge_called = matches!(
+                state.extra.remove(JUDGE_CALLED_KEY),
+                Some(StateValue::Bool(true))
+            );
+            let confidence = match state.extra.remove(CONFIDENCE_KEY) {
+                Some(StateValue::String(confidence)) => confidence.parse::<f64>().ok(),
+                _ => None,
+            };
             if let Some(observer) = &self.observer {
                 let source = state
                     .extra
@@ -560,7 +577,8 @@ impl Processor for TierStageClassifier {
                     selected_rank: tier.rank,
                     category: tier.category.as_str(),
                     provider_model: driver.provider_model(selected_model_id).as_str(),
-                    confidence: None,
+                    confidence,
+                    judge_called,
                     prior_tier: previous.as_deref(),
                     candidates,
                     outcome: observation.class,
@@ -742,6 +760,13 @@ impl Classifier for JudgeStamp {
         let driver = scoped.as_ref().unwrap_or(driver);
         let (mut classification, served) = self.inner.score(state, request, driver).await?;
         if let Some(winner) = classification.argmax(false)? {
+            state
+                .extra
+                .insert(JUDGE_CALLED_KEY.to_string(), StateValue::Bool(true));
+            state.extra.insert(
+                CONFIDENCE_KEY.to_string(),
+                StateValue::String(format!("{:.6}", winner.confidence)),
+            );
             let winner_tier = winner
                 .category
                 .as_ref()

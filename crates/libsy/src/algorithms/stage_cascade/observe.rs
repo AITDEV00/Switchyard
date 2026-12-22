@@ -31,6 +31,7 @@ pub struct DecisionObservation<'a> {
     pub category: &'a str,
     pub provider_model: &'a str,
     pub confidence: Option<f64>,
+    pub judge_called: bool,
     pub prior_tier: Option<&'a str>,
     pub candidates: Vec<&'a str>,
     pub outcome: OutcomeClass,
@@ -167,7 +168,7 @@ impl ObservationEmitter {
             "pinned": observation.pinned,
             "failing_set": self.failing_set_summary(observation.failing_set),
             "capacity_header_present": capacity_header_present,
-            "judge_called": observation.source == "llm_classifier",
+            "judge_called": observation.judge_called,
             "refs": self.refs(request),
         });
         event.to_string()
@@ -420,6 +421,7 @@ mod tests {
             category: "fast",
             provider_model: "fast-model",
             confidence: None,
+            judge_called: false,
             prior_tier: Some("fast"),
             candidates: vec!["fast", "deep"],
             outcome: OutcomeClass::Unattributable,
