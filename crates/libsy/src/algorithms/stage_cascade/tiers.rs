@@ -52,6 +52,7 @@ fn escalated(signal: &crate::algorithms::util::tool_signals::ToolSignals) -> boo
         || signal.loop_alternating
         || signal.loop_error_streak
         || signal.same_file_churn
+        || signal.semantic_actions.loop_repeated_read
         || (signal.verification_failed && signal.edits_since_verification)
 }
 
@@ -339,7 +340,6 @@ impl TierStageClassifier {
             return self.apply_policy(
                 state,
                 driver,
-                request,
                 current,
                 selected,
                 DecisionSource::NoSignal,
@@ -414,7 +414,7 @@ impl TierStageClassifier {
                     (proposed, source)
                 };
                 self.apply_policy(
-                    state, driver, request, current, selected, source, confidence, &ledger,
+                    state, driver, current, selected, source, confidence, &ledger,
                 )
             }
         }
@@ -425,7 +425,6 @@ impl TierStageClassifier {
         &self,
         state: &mut State,
         driver: &Driver,
-        request: &Request,
         current: &StageTierPlan,
         selected: &StageTierPlan,
         source: DecisionSource,
@@ -457,7 +456,6 @@ impl TierStageClassifier {
             "budget_denied" => DecisionSource::SwitchBudgetDenied,
             _ => source,
         };
-        let _ = request;
         self.resolved(state, driver, chosen, chosen_source, confidence)
     }
 
@@ -802,6 +800,14 @@ impl Classifier for JudgeStamp {
                         SOURCE_KEY.to_string(),
                         StateValue::String(DecisionSource::PolicyObserved.as_str().to_string()),
                     );
+                    driver.set_evidence(serde_json::json!({
+                        "source": DecisionSource::PolicyObserved.as_str(),
+                        "verdict": current.id,
+                        "category": current.category.as_str(),
+                        "proposed_tier": winner_tier.id,
+                        "proposed_category": winner_tier.category.as_str(),
+                        "confidence": winner.confidence,
+                    }));
                     return Ok((classification, served));
                 }
             }

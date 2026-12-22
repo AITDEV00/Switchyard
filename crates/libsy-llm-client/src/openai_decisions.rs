@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use switchyard_protocol::{
     BooleanEstimate, DecisionAnswer, DecisionCitation, DecisionKind, DecisionRequest,
     DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
-    RoutedDecisionClient, ScoreValue, Usage,
+    RoutedDecisionClient, ScoreValue, Usage, validate_citations_bounds,
 };
 
 use crate::client::convert_reqwest_error;
@@ -87,6 +87,10 @@ impl RoutedDecisionClient for OpenAiDecisionClient {
             serde_json::from_slice(&body).map_err(|source| LlmClientError::InvalidResponse {
                 source: Box::new(source),
             })?;
+        for answer in &response.answers {
+            validate_citations_bounds(answer.citations.as_deref())
+                .map_err(|message| LlmClientError::ResponseTranslation(message.into()))?;
+        }
         let mut questions = request.questions;
         let mut answers = BTreeMap::new();
         for answer in response.answers {

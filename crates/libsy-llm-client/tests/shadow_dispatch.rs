@@ -576,6 +576,71 @@ async fn shadow_concurrency_and_queue_bounds_drop_excess_work() {
 }
 
 #[tokio::test]
+async fn queued_shadow_releases_its_queue_slot_when_it_starts() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = tokio_mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    let test_harness = build_harness(
+        Arc::new(PrimaryClient {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(BlockingShadowClient {
+            calls: Arc::clone(&calls),
+            active,
+            max_active,
+            started: started_tx,
+            release: Arc::clone(&release),
+        }),
+    );
+    let bounded = StageCascadeShadowConfig {
+        max_concurrency: 1,
+        max_queue_depth: 1,
+        timeout_ms: 5000,
+        ..config()
+    };
+
+    let (first_result, first_events) = test_harness.run(bounded.clone(), request()).await;
+    assert!(first_result.is_ok());
+    tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("first call must start")
+        .expect("started channel open");
+
+    let (second_result, second_events) = test_harness.run(bounded.clone(), request()).await;
+    assert!(second_result.is_ok());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("queued call must start")
+        .expect("started channel open");
+
+    // The second call now holds the only execution slot. Its queue entry must
+    // already be released so a third call is queued instead of rejected.
+    let (third_result, third_events) = test_harness.run(bounded, request()).await;
+    assert!(third_result.is_ok());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("third call must start once the second finishes")
+        .expect("started channel open");
+    release.add_permits(1);
+
+    let first = next_shadow_event(&first_events).await;
+    let second = next_shadow_event(&second_events).await;
+    let third = next_shadow_event(&third_events).await;
+    assert_eq!(first["outcome"], "completed");
+    assert_eq!(second["outcome"], "completed");
+    assert_eq!(third["outcome"], "completed");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
 async fn queued_shadow_times_out_while_waiting_for_a_slot() {
     let calls = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(AtomicUsize::new(0));
@@ -618,6 +683,8 @@ async fn queued_shadow_times_out_while_waiting_for_a_slot() {
     let queued = next_shadow_event(&queued_events).await;
     assert_eq!(queued["outcome"], "dropped");
     assert_eq!(queued["reason"], "queue_timeout");
+    assert_eq!(queued["shadow_model"], SHADOW);
+    assert_eq!(queued["shadow_provider_model"], SHADOW);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     release.add_permits(1);
@@ -906,4 +973,24 @@ async fn shadow_retry_budget_is_enforced_by_transport() {
     assert_eq!(event["outcome"], "failed");
     assert_eq!(event["reason"], "upstream_status");
     assert_eq!(event["status_code"], 503);
+}
+
+struct CallOnlyClient;
+
+#[async_trait]
+impl RoutedLlmClient for CallOnlyClient {
+    async fn call(&self, _request: Request) -> Result<Response, LlmClientError> {
+        Err(LlmClientError::General("call is not used".into()))
+    }
+}
+
+#[tokio::test]
+async fn default_call_shadow_fails_closed_instead_of_running_a_normal_call() {
+    let result = CallOnlyClient
+        .call_shadow(Request::default(), ShadowCallOptions::default())
+        .await;
+    assert!(
+        matches!(result, Err(LlmClientError::Configuration { .. })),
+        "a client without an isolated shadow path must not alias call()"
+    );
 }

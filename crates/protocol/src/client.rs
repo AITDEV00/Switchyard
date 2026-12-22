@@ -266,20 +266,15 @@ pub trait RoutedLlmClient: Send + Sync {
     ///
     /// Implementations must not forward caller credentials or application headers
     /// except those listed in `options.forward_headers`, must reject redirects,
-    /// and must never stream. The default implementation delegates to [`Self::call`]
-    /// for hosts that own transport isolation themselves.
+    /// and must never stream. Shadow calls require an implementation that enforces
+    /// those guarantees; the default fails closed instead of running a normal call.
     async fn call_shadow(
         &self,
-        request: Request,
-        options: ShadowCallOptions,
+        _request: Request,
+        _options: ShadowCallOptions,
     ) -> Result<ShadowCallResult, LlmClientError> {
-        let _ = options;
-        let response = self.call(request).await?;
-        Ok(ShadowCallResult {
-            response,
-            attempts: 1,
-            status_code: 200,
-            response_bytes: 0,
+        Err(LlmClientError::Configuration {
+            message: "this client does not support isolated shadow calls".to_string(),
         })
     }
 }

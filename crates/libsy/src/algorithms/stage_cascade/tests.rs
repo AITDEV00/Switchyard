@@ -4,15 +4,16 @@
 //! Behavior tests for the three-tier stage cascade.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use switchyard_protocol::{
     Category, ContentBlock, DecisionAnswer, DecisionCitation, DecisionResponse, DecisionValue,
-    LlmClientError, LlmRequest, Message, Metadata, ModelId, Request, Response, Role, ToolCall,
-    ToolResult,
+    LlmClientError, LlmRequest, Message, Metadata, ModelId, Probability, Request, Response, Role,
+    ToolCall, ToolResult,
 };
 
 use super::StageCascade;
+use super::observe::ObservationEmitter;
 use super::shadow::shadow_proposal;
 use crate::LlmFallback;
 use crate::algorithms::llm_class::{
@@ -119,6 +120,7 @@ struct Recorder {
     decision_calls: parking_lot::Mutex<Vec<String>>,
     selection: parking_lot::Mutex<Option<String>>,
     citations: parking_lot::Mutex<Option<Vec<DecisionCitation>>>,
+    probabilities: parking_lot::Mutex<Option<Vec<f64>>>,
     fail_decisions: parking_lot::Mutex<bool>,
 }
 
@@ -133,6 +135,10 @@ impl Recorder {
 
     fn cite(self: &Arc<Self>, citations: Vec<DecisionCitation>) {
         *self.citations.lock() = Some(citations);
+    }
+
+    fn probabilities(self: &Arc<Self>, probabilities: Vec<f64>) {
+        *self.probabilities.lock() = Some(probabilities);
     }
 
     /// Serves the routed leaf the way a host does after routing: records
@@ -165,6 +171,13 @@ impl Recorder {
                             .unwrap_or_else(|| EFFICIENT.to_string());
                         recorder.decision_calls.lock().push(selected.clone());
                         let citations = recorder.citations.lock().clone();
+                        let probabilities = recorder.probabilities.lock().clone().map(|values| {
+                            [EFFICIENT, CAPABLE, REASONER]
+                                .iter()
+                                .zip(values)
+                                .map(|(id, value)| ((*id).to_string(), Probability(value)))
+                                .collect::<BTreeMap<_, _>>()
+                        });
                         let answer = if *recorder.fail_decisions.lock() {
                             Err(LibsyError::client_call(
                                 JUDGE,
@@ -179,7 +192,7 @@ impl Recorder {
                                     DecisionAnswer {
                                         value: DecisionValue::Choice {
                                             selected,
-                                            probabilities: None,
+                                            probabilities,
                                         },
                                         provider_confidence: None,
                                         citations,
@@ -879,6 +892,40 @@ async fn tiered_judge_records_citations_in_evidence_and_cache() -> Result<()> {
 }
 
 #[tokio::test]
+async fn observation_reports_judge_called_and_selected_probability() -> Result<()> {
+    let (sender, receiver) = mpsc::sync_channel(8);
+    let emitter = Arc::new(ObservationEmitter::with_sender(
+        sender,
+        b"test-key".to_vec(),
+        "v1".to_string(),
+    ));
+    let algorithm: Arc<dyn Algorithm> = Arc::new(StageCascade::with_observer(
+        cascade_config(),
+        Some(emitter),
+    )?);
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    recorder.probabilities(vec![0.2, 0.75, 0.05]);
+    let selected = answer_target(
+        algorithm,
+        session_request("debug this concurrent scheduler bug"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(selected, CAPABLE);
+    let line = receiver.try_recv().expect("routing decision event");
+    let value: serde_json::Value = serde_json::from_str(&line).expect("json event");
+    assert_eq!(value["event"], "routing_decision");
+    assert_eq!(value["judge_called"], true);
+    let confidence = value["confidence"].as_f64().expect("confidence");
+    assert!(
+        (confidence - 0.75).abs() < 1e-6,
+        "observation must carry the judge's selected probability, got {confidence}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn tiered_judge_rejects_unknown_citations_and_falls_open() -> Result<()> {
     let algorithm = cascade();
     let recorder = Arc::new(Recorder::default());
@@ -1388,6 +1435,13 @@ async fn observe_policy_records_but_does_not_serve_a_switch() -> Result<()> {
         "fast",
         "observe mode must not serve the proposed escalation"
     );
+    let evidence = outcome
+        .metadata
+        .expect("routing metadata")
+        .evidence
+        .expect("routing evidence");
+    assert_eq!(evidence["source"], "policy_observed");
+    assert_eq!(evidence["verdict"], "fast");
     Ok(())
 }
 
@@ -1443,6 +1497,14 @@ async fn shadow_policy_keeps_current_tier_when_judge_proposes_specialist() -> Re
     assert_eq!(proposal.proposed_tier, "math");
     assert_eq!(proposal.proposed_category, "math");
     assert_eq!(recorder.decision_calls.lock().as_slice(), ["math"]);
+    let evidence = outcome
+        .metadata
+        .expect("routing metadata")
+        .evidence
+        .expect("routing evidence");
+    assert_eq!(evidence["source"], "policy_observed");
+    assert_eq!(evidence["verdict"], "fast");
+    assert_eq!(evidence["proposed_tier"], "math");
     Ok(())
 }
 

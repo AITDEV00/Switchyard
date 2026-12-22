@@ -290,7 +290,7 @@ impl ShadowDispatcher {
         let deadline = tokio::time::Instant::now() + config.timeout();
         let shadow_lane = Arc::clone(&lane);
         tokio::spawn(async move {
-            let _queued_guard = queued_guard;
+            let shadow_provider = clients.provider_model(&shadow_target).clone();
             let permit = match admission {
                 Admission::Immediate(permit) => Some(permit),
                 Admission::Queued => {
@@ -304,8 +304,8 @@ impl ShadowDispatcher {
                         Ok(Err(_)) => {
                             let outcome = unstarted_outcome(
                                 &proposal,
-                                &primary_target,
-                                &primary_provider_model,
+                                (&primary_target, &primary_provider_model),
+                                (&shadow_target, &shadow_provider),
                                 &config,
                                 ShadowOutcomeClass::Dropped,
                                 "router_closing",
@@ -317,8 +317,8 @@ impl ShadowDispatcher {
                         Err(_) => {
                             let outcome = unstarted_outcome(
                                 &proposal,
-                                &primary_target,
-                                &primary_provider_model,
+                                (&primary_target, &primary_provider_model),
+                                (&shadow_target, &shadow_provider),
                                 &config,
                                 ShadowOutcomeClass::Dropped,
                                 "queue_timeout",
@@ -331,6 +331,7 @@ impl ShadowDispatcher {
                 }
                 Admission::Full => None,
             };
+            drop(queued_guard);
             let Some(permit) = permit else {
                 return;
             };
@@ -349,8 +350,8 @@ impl ShadowDispatcher {
                 Err(_) => {
                     let outcome = unstarted_outcome(
                         &proposal,
-                        &primary_target,
-                        &primary_provider_model,
+                        (&primary_target, &primary_provider_model),
+                        (&shadow_target, &shadow_provider),
                         &config,
                         ShadowOutcomeClass::Failed,
                         "backend_unresolved",
@@ -377,7 +378,6 @@ impl ShadowDispatcher {
             let finished_at_ms = system_time_ms();
             let queue_wait_ms = duration_millis(started.saturating_duration_since(enqueued));
             let latency_ms = duration_millis(finished.saturating_duration_since(started));
-            let shadow_provider = clients.provider_model(&shadow_target).clone();
             let outcome = match result {
                 Ok(Ok((attempts, status_code, response_bytes, aggregate))) => {
                     let text = completion_text(&aggregate);
@@ -483,8 +483,8 @@ impl ShadowDispatcher {
 
 fn unstarted_outcome(
     proposal: &ShadowProposal,
-    primary_target: &ModelId,
-    primary_provider_model: &ModelId,
+    primary: (&ModelId, &ModelId),
+    shadow: (&ModelId, &ModelId),
     config: &StageCascadeShadowConfig,
     class: ShadowOutcomeClass,
     reason: &'static str,
@@ -496,12 +496,12 @@ fn unstarted_outcome(
         policy_fingerprint: proposal.policy_fingerprint.clone(),
         primary_tier: proposal.primary_tier.clone(),
         primary_category: proposal.primary_category.clone(),
-        primary_model: primary_target.to_string(),
-        primary_provider_model: primary_provider_model.to_string(),
+        primary_model: primary.0.to_string(),
+        primary_provider_model: primary.1.to_string(),
         shadow_tier: Some(proposal.proposed_tier.clone()),
         shadow_category: Some(proposal.proposed_category.clone()),
-        shadow_model: None,
-        shadow_provider_model: None,
+        shadow_model: Some(shadow.0.to_string()),
+        shadow_provider_model: Some(shadow.1.to_string()),
         sample_rate: config.sample_rate,
         outcome: class,
         reason: reason.to_string(),

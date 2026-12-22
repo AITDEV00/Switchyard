@@ -106,6 +106,41 @@ pub const MAX_DECISION_CITATION_CODE_BYTES: usize = 64;
 /// Maximum bytes in a citation evidence identifier.
 pub const MAX_DECISION_CITATION_ID_BYTES: usize = 128;
 
+/// Checks the count and per-field bounds of citations at a protocol boundary.
+///
+/// Provider adapters call this on decoded answers before returning them, so an
+/// oversized citation list or field cannot enter the protocol layer only to be
+/// rejected later by an algorithm.
+pub fn validate_citations_bounds(
+    citations: Option<&[DecisionCitation]>,
+) -> Result<(), &'static str> {
+    let Some(citations) = citations else {
+        return Ok(());
+    };
+    if citations.len() > MAX_DECISION_CITATIONS {
+        return Err("decision answer carries too many citations");
+    }
+    for citation in citations {
+        match citation {
+            DecisionCitation::Message { reason_code, .. }
+            | DecisionCitation::Evidence { reason_code, .. } => {
+                if let Some(reason_code) = reason_code
+                    && (reason_code.is_empty()
+                        || reason_code.len() > MAX_DECISION_CITATION_CODE_BYTES)
+                {
+                    return Err("decision citation reason code exceeds bounds");
+                }
+            }
+        }
+        if let DecisionCitation::Evidence { id, .. } = citation
+            && (id.is_empty() || id.len() > MAX_DECISION_CITATION_ID_BYTES)
+        {
+            return Err("decision citation evidence id exceeds bounds");
+        }
+    }
+    Ok(())
+}
+
 /// A bounded reference to one supplied context item backing an answer.
 ///
 /// Citations name positions or identifiers in the request's input rather than

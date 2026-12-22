@@ -427,7 +427,8 @@ pub fn score_signal(signal: &ToolSignals) -> ScoreResult {
             + u8::from(signal.loop_repeated_call)
             + u8::from(signal.loop_alternating)
             + u8::from(signal.loop_error_streak)
-            + u8::from(signal.same_file_churn),
+            + u8::from(signal.same_file_churn)
+            + u8::from(signal.semantic_actions.loop_repeated_read),
     );
     let verification_pressure = f64::from(u8::from(
         signal.verification_failed && signal.edits_since_verification,
@@ -491,6 +492,7 @@ fn override_reason(signal: &ToolSignals) -> Option<OverrideReason> {
         || signal.loop_alternating
         || signal.loop_error_streak
         || signal.same_file_churn
+        || signal.semantic_actions.loop_repeated_read
     {
         return Some(OverrideReason::LoopDetected);
     }

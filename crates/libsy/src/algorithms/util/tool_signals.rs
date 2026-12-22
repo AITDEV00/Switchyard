@@ -1676,16 +1676,21 @@ fn patch_path_of(arguments: &Value) -> Option<String> {
 }
 
 fn shell_path_target(command: &Value) -> Option<String> {
-    let command = match command {
-        Value::String(command) => command.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => return None,
-    };
-    shell_segments(&command).find_map(shell_segment_target)
+    match command {
+        Value::String(command) => shell_segments(command).find_map(shell_segment_target),
+        Value::Array(parts) => {
+            let words: Vec<String> = parts
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if words.is_empty() {
+                return None;
+            }
+            shell_segment_target_words(&words)
+        }
+        _ => None,
+    }
 }
 
 fn shell_segment_target(segment: &str) -> Option<String> {
@@ -1695,6 +1700,10 @@ fn shell_segment_target(segment: &str) -> Option<String> {
             .map(str::to_string)
             .collect()
     });
+    shell_segment_target_words(&words)
+}
+
+fn shell_segment_target_words(words: &[String]) -> Option<String> {
     let mut program_index = 0;
     if words.first().is_some_and(|word| word == "env") {
         program_index = 1;
@@ -1706,7 +1715,7 @@ fn shell_segment_target(segment: &str) -> Option<String> {
     }
     let program = words.get(program_index).map(|word| program_name(word))?;
     if program == "git" {
-        return git_subcommand_target(&words, program_index + 1);
+        return git_subcommand_target(words, program_index + 1);
     }
     let mut input_redirect = None;
     let mut output_redirect = None;
@@ -1737,7 +1746,7 @@ fn shell_segment_target(segment: &str) -> Option<String> {
         }
     }
     let recognized =
-        BASH_READ_COMMANDS.contains(&program) || matches!(program, "sed" | "perl" | "cp" | "mv");
+        BASH_READ_COMMANDS.contains(&program) || matches!(program, "perl" | "cp" | "mv");
     if recognized {
         return operands.pop().or(input_redirect).or(output_redirect);
     }
@@ -1765,12 +1774,6 @@ fn git_subcommand_target(words: &[String], start: usize) -> Option<String> {
         }
     }
     let subcommand = words.get(index)?.as_str();
-    if matches!(
-        subcommand,
-        "status" | "branch" | "rev-parse" | "remote" | "config" | "tag"
-    ) {
-        return None;
-    }
     if !matches!(
         subcommand,
         "diff"
@@ -2005,7 +2008,6 @@ fn extract_trajectory_signals(
         target: step.target.as_ref(),
         mutates: step.mutated,
         result_digest: step.result.as_str(),
-        resets_drift: step.mutated || step.verification_outcome == Some(true),
     });
     let semantic_actions = semantic_action_signals(summarize_actions(projected));
 
@@ -4880,6 +4882,14 @@ mod tests {
         assert_eq!(signals.semantic_actions.edited_files, 1);
         assert_eq!(signals.semantic_actions.edited_files_read_before, 1);
         assert_eq!(signals.semantic_actions.uncovered_edits, 0);
+    }
+
+    #[test]
+    fn argv_command_preserves_spaces_in_path_target() {
+        assert_eq!(
+            shell_path_target(&json!(["cat", "my file.rs"])).as_deref(),
+            Some("my file.rs")
+        );
     }
 
     #[test]

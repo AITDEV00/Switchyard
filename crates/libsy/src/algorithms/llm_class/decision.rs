@@ -137,21 +137,18 @@ fn validate_citations(
         ));
     }
     for citation in citations {
+        let reason_code = match citation {
+            DecisionCitation::Message { reason_code, .. }
+            | DecisionCitation::Evidence { reason_code, .. } => reason_code.as_deref(),
+        };
+        if reason_code.is_some_and(|reason| !valid_reason_code(reason)) {
+            return Err(LibsyError::invalid_decision(
+                judge.clone(),
+                "decision citation reason code is invalid",
+            ));
+        }
         match citation {
-            DecisionCitation::Message {
-                index,
-                block,
-                reason_code,
-            } => {
-                if reason_code
-                    .as_deref()
-                    .is_some_and(|reason| !valid_reason_code(reason))
-                {
-                    return Err(LibsyError::invalid_decision(
-                        judge.clone(),
-                        "decision citation reason code is invalid",
-                    ));
-                }
+            DecisionCitation::Message { index, block, .. } => {
                 let blocks = usize::try_from(*index)
                     .ok()
                     .and_then(|index| context.message_blocks.get(index))
@@ -178,16 +175,7 @@ fn validate_citations(
                     ));
                 }
             }
-            DecisionCitation::Evidence { id, reason_code } => {
-                if reason_code
-                    .as_deref()
-                    .is_some_and(|reason| !valid_reason_code(reason))
-                {
-                    return Err(LibsyError::invalid_decision(
-                        judge.clone(),
-                        "decision citation reason code is invalid",
-                    ));
-                }
+            DecisionCitation::Evidence { id, .. } => {
                 if id.is_empty()
                     || id.len() > MAX_DECISION_CITATION_ID_BYTES
                     || id.chars().any(char::is_control)
@@ -573,12 +561,13 @@ impl DecisionClassifier {
         &self,
         driver: &Driver,
         category: Category,
+        confidence: Option<f64>,
         evidence: Value,
     ) -> Result<(Classification, Option<Response>)> {
         let target = driver.first_model_for(&category)?.clone();
         let selected = Score {
             target,
-            confidence: 1.0,
+            confidence: confidence.unwrap_or(1.0),
             category: Some(category),
         };
         driver.record_judgment(Some(selected.clone()), Some(evidence.clone()));
@@ -820,7 +809,12 @@ impl Classifier for DecisionClassifier {
                         "provider_confidence": selection.provider_confidence,
                         "citations": selection.citations,
                     });
-                    return self.category_response(driver, category, evidence);
+                    return self.category_response(
+                        driver,
+                        category,
+                        selection.confidence,
+                        evidence,
+                    );
                 }
                 let evidence = json!({
                     "source": "decision_cache_abstain",
@@ -898,7 +892,7 @@ impl Classifier for DecisionClassifier {
                 "margin": selection.margin,
                 "citations": selection.citations,
             });
-            return self.category_response(driver, category, evidence);
+            return self.category_response(driver, category, selection.confidence, evidence);
         }
         if let Some(CachedDecision::Score(selection)) = cached {
             let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);

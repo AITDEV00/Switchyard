@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use switchyard_protocol::{
     BooleanEstimate, DecisionAnswer, DecisionCitation, DecisionKind, DecisionRequest,
     DecisionResponse, DecisionValue, ModelId, Probability, ProviderConfidence,
-    RoutedDecisionClient, ScoreValue, Usage,
+    RoutedDecisionClient, ScoreValue, Usage, validate_citations_bounds,
 };
 
 use crate::client::convert_reqwest_error;
@@ -91,6 +91,10 @@ impl RoutedDecisionClient for SystemOneClient {
             return Err(LlmClientError::ResponseTranslation(
                 "System One answer keys do not match the requested question keys".into(),
             ));
+        }
+        for answer in response.answers.values() {
+            validate_citations_bounds(answer.citations.as_deref())
+                .map_err(|message| LlmClientError::ResponseTranslation(message.into()))?;
         }
         let answers = response
             .answers

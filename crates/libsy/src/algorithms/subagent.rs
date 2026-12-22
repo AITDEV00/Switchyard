@@ -12,7 +12,9 @@ use super::fall_through::FallThrough;
 use super::util::affinity::{AffinityRouter, ClassifyTrigger};
 use super::util::subagent::SubagentGate;
 use crate::algorithms::llm_class::DefaultCategoryClassifier;
-use crate::core::algorithm::{Algorithm, Driver};
+use crate::algorithms::stage_cascade::observe::ObservationEmitter;
+use crate::algorithms::stage_cascade::plan::StageCascadeShadowConfig;
+use crate::core::algorithm::{Algorithm, AnswerSummary, Driver};
 use crate::core::classifier::Classifier;
 use crate::{LibsyError, Result, RoutingOutcome};
 
@@ -129,6 +131,22 @@ impl Algorithm for SubagentRouter {
             self.parent.clone().route(driver, request).await
         }
     }
+
+    fn tracks_answers(&self) -> bool {
+        self.parent.tracks_answers()
+    }
+
+    async fn observe_answer(&self, session_id: &str, answer: AnswerSummary) {
+        self.parent.observe_answer(session_id, answer).await;
+    }
+
+    fn shadow_config(&self) -> Option<&StageCascadeShadowConfig> {
+        self.parent.shadow_config()
+    }
+
+    fn observation_emitter(&self) -> Option<Arc<ObservationEmitter>> {
+        self.parent.observation_emitter()
+    }
 }
 
 #[cfg(test)]
@@ -141,9 +159,50 @@ mod tests {
 
     use super::{SubagentRouter, SubagentRouterConfig};
     use crate::algorithms::passthrough::Passthrough;
+    use crate::core::algorithm::{Algorithm, AnswerSummary, Driver};
     use crate::core::classifier::{Classification, Classifier, Score};
     use crate::core::testing::{echo, test_drive_with_models};
-    use crate::{ClassifyTrigger, Driver, RuntimeModels, State};
+    use crate::{
+        ClassifyTrigger, LibsyError, ObservationEmitter, RoutingOutcome, RuntimeModels,
+        StageCascadeShadowConfig, State,
+    };
+
+    struct HookedParent {
+        shadow: StageCascadeShadowConfig,
+        emitter: Arc<ObservationEmitter>,
+        observed: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Algorithm for HookedParent {
+        fn name(&self) -> &str {
+            "hooked-parent"
+        }
+
+        async fn route(
+            self: Arc<Self>,
+            _driver: Driver,
+            _request: Request,
+        ) -> crate::Result<RoutingOutcome> {
+            Err(LibsyError::NoTargets)
+        }
+
+        fn tracks_answers(&self) -> bool {
+            true
+        }
+
+        async fn observe_answer(&self, _session_id: &str, _answer: AnswerSummary) {
+            self.observed.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn shadow_config(&self) -> Option<&StageCascadeShadowConfig> {
+            Some(&self.shadow)
+        }
+
+        fn observation_emitter(&self) -> Option<Arc<ObservationEmitter>> {
+            Some(Arc::clone(&self.emitter))
+        }
+    }
 
     struct ScriptedClassifier {
         calls: AtomicUsize,
@@ -210,6 +269,41 @@ mod tests {
             subagent_identity_unsupported: true,
             ..Metadata::default()
         }))
+    }
+
+    #[tokio::test]
+    async fn delegates_answer_tracking_shadow_and_observation_to_the_parent() -> crate::Result<()> {
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
+        let emitter = Arc::new(ObservationEmitter::with_sender(
+            sender,
+            b"test-key".to_vec(),
+            "v1".to_string(),
+        ));
+        let parent = Arc::new(HookedParent {
+            shadow: StageCascadeShadowConfig::default(),
+            emitter: Arc::clone(&emitter),
+            observed: AtomicUsize::new(0),
+        });
+        let router = SubagentRouter::new(parent.clone(), SubagentRouterConfig::fixed_target())?;
+        assert!(router.tracks_answers());
+        assert!(router.shadow_config().is_some());
+        assert!(
+            router
+                .observation_emitter()
+                .is_some_and(|candidate| Arc::ptr_eq(&candidate, &emitter))
+        );
+        router
+            .observe_answer(
+                "session-1",
+                AnswerSummary {
+                    final_reply: true,
+                    input_tokens: None,
+                    output_tokens: None,
+                },
+            )
+            .await;
+        assert_eq!(parent.observed.load(Ordering::Relaxed), 1);
+        Ok(())
     }
 
     #[tokio::test]

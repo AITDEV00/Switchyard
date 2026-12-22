@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use serde_json::json;
 use switchyard_llm_client::{LlmClientError, OpenAiDecisionClient, SystemOneClient};
-use switchyard_protocol::{DecisionCitation, DecisionRequest, RoutedDecisionClient};
+use switchyard_protocol::{
+    DecisionCitation, DecisionRequest, MAX_DECISION_CITATION_CODE_BYTES, MAX_DECISION_CITATIONS,
+    RoutedDecisionClient,
+};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -194,6 +197,86 @@ async fn system_one_rejects_malformed_citations() -> Result<(), Box<dyn std::err
     assert!(matches!(
         client.call(decision_request()).await,
         Err(LlmClientError::InvalidResponse { .. })
+    ));
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn openai_decisions_rejects_citations_over_the_protocol_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    let client = OpenAiDecisionClient::new(
+        server.uri().parse()?,
+        "test-key".into(),
+        Duration::from_secs(2),
+    )?;
+    let citations: Vec<_> = (0..=MAX_DECISION_CITATIONS)
+        .map(|index| json!({"type": "message", "index": index}))
+        .collect();
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "judge",
+            "answers": [{
+                "type": "choice",
+                "name": "route",
+                "choice": "capable",
+                "probabilities": [
+                    {"value": "capable", "probability": 0.9},
+                    {"value": "efficient", "probability": 0.1}
+                ],
+                "citations": citations
+            }],
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "total_tokens": 2,
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0}
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        client.call(decision_request()).await,
+        Err(LlmClientError::ResponseTranslation(_))
+    ));
+    server.verify().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_one_rejects_oversized_citation_fields() -> Result<(), Box<dyn std::error::Error>> {
+    let server = MockServer::start().await;
+    let client = SystemOneClient::new(
+        format!("{}/v1/systemone", server.uri()).parse()?,
+        "test-key".into(),
+        Duration::from_secs(2),
+    )?;
+    let oversized_reason = "x".repeat(MAX_DECISION_CITATION_CODE_BYTES + 1);
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "jev-1.0",
+            "answers": {"route": {
+                "type": "choice",
+                "choice": "capable",
+                "probabilities": {"capable": 0.9, "efficient": 0.1},
+                "citations": [{
+                    "type": "message",
+                    "index": 0,
+                    "reason_code": oversized_reason
+                }]
+            }},
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        client.call(decision_request()).await,
+        Err(LlmClientError::ResponseTranslation(_))
     ));
     server.verify().await;
     Ok(())

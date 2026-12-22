@@ -639,17 +639,6 @@ impl TranslatingLlmClient {
                 backend.apply_forwarded_auth(builder, metadata)
             }
             SendMode::Shadow(options) => {
-                if backend.is_forwarding_auth() {
-                    return Err(AttemptFailure {
-                        error: LlmClientError::Configuration {
-                            message: format!(
-                                "model {target_name:?} cannot be used for shadow calls because it forwards caller credentials"
-                            ),
-                        },
-                        status: None,
-                        retry_after: None,
-                    });
-                }
                 forward_shadow_headers(builder, metadata, &options.forward_headers, backend)
             }
         };

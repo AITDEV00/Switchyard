@@ -87,7 +87,6 @@ pub(crate) struct ProjectedStep<'a> {
     pub(crate) target: Option<&'a CanonicalTarget>,
     pub(crate) mutates: bool,
     pub(crate) result_digest: &'a str,
-    pub(crate) resets_drift: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -114,7 +113,6 @@ struct RoundBucket<'a> {
     kinds: BTreeSet<ActionKind>,
     read_targets: BTreeMap<&'a CanonicalTarget, &'a str>,
     mutate_targets: BTreeSet<&'a CanonicalTarget>,
-    resets_drift: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -137,9 +135,6 @@ where
     for bucket in rounds.values() {
         summary.action_kinds.extend(bucket.kinds.iter().copied());
         summary.action_rounds = summary.action_rounds.saturating_add(1);
-        if bucket.resets_drift {
-            drift.clear();
-        }
         for target in &bucket.mutate_targets {
             let Some(target) = track_target(target, &mut seen_targets) else {
                 continue;
@@ -152,10 +147,13 @@ where
                     summary.uncovered_edits = summary.uncovered_edits.saturating_add(1);
                 }
             }
-            if let Some(state) = drift.get_mut(target) {
-                state.mutated_since_read = true;
-                state.same_digest_streak = 0;
-            }
+            let state = drift.entry(target).or_insert(DriftState {
+                last_digest: "",
+                same_digest_streak: 0,
+                mutated_since_read: true,
+            });
+            state.mutated_since_read = true;
+            state.same_digest_streak = 0;
         }
         for (target, digest) in &bucket.read_targets {
             let Some(target) = track_target(target, &mut seen_targets) else {
@@ -175,9 +173,11 @@ where
                 continue;
             }
             summary.repeated_read_incidents = summary.repeated_read_incidents.saturating_add(1);
-            let Some(state) = drift.get_mut(target) else {
-                continue;
-            };
+            let state = drift.entry(target).or_insert(DriftState {
+                last_digest: digest,
+                same_digest_streak: 1,
+                mutated_since_read: false,
+            });
             if state.mutated_since_read {
                 state.mutated_since_read = false;
                 state.last_digest = digest;
@@ -211,7 +211,6 @@ where
         if step.mutates {
             bucket.kinds.insert(ActionKind::Mutate);
         }
-        bucket.resets_drift |= step.resets_drift;
         if let Some(target) = step.target {
             if step.mutates {
                 if bucket.mutate_targets.len() < MAX_TRACKED_TARGETS
@@ -266,7 +265,6 @@ mod tests {
             target,
             mutates,
             result_digest,
-            resets_drift: mutates,
         }
     }
 
@@ -379,5 +377,37 @@ mod tests {
         assert_eq!(summary.repeated_read_incidents, 2);
         assert_eq!(summary.stale_read_incidents, 1);
         assert!(!summary.loop_repeated_read);
+    }
+
+    #[test]
+    fn mutating_one_target_does_not_reset_another_targets_read_chain() {
+        let a = target("src/a.rs");
+        let b = target("src/b.rs");
+        let summary = summarize_actions([
+            step(1, ActionKind::Read, Some(&a), false, "a"),
+            step(1, ActionKind::Read, Some(&b), false, "b"),
+            step(2, ActionKind::Read, Some(&b), false, "b"),
+            step(3, ActionKind::Mutate, Some(&a), true, "edit-a"),
+            step(4, ActionKind::Read, Some(&b), false, "b"),
+        ]);
+        assert_eq!(summary.repeated_read_incidents, 2);
+        assert_eq!(summary.stale_read_incidents, 2);
+        assert!(summary.loop_repeated_read);
+    }
+
+    #[test]
+    fn mutation_restarts_the_loop_chain_for_the_mutated_target() {
+        let a = target("src/a.rs");
+        let summary = summarize_actions([
+            step(1, ActionKind::Read, Some(&a), false, "same"),
+            step(2, ActionKind::Read, Some(&a), false, "same"),
+            step(3, ActionKind::Mutate, Some(&a), true, "edit"),
+            step(4, ActionKind::Read, Some(&a), false, "same"),
+            step(5, ActionKind::Read, Some(&a), false, "same"),
+            step(6, ActionKind::Read, Some(&a), false, "same"),
+        ]);
+        assert_eq!(summary.repeated_read_incidents, 4);
+        assert_eq!(summary.stale_read_incidents, 3);
+        assert!(summary.loop_repeated_read);
     }
 }

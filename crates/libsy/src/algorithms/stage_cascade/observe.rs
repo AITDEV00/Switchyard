@@ -19,6 +19,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 const EVENT_SCHEMA_VERSION: u32 = 1;
 const CHANNEL_CAPACITY: usize = 256;
+const MAX_EVENT_BYTES: usize = 16 * 1024;
 const CAPACITY_HEADER: &str = "x-switchyard-tier-capacity";
 
 #[derive(Clone, Debug)]
@@ -209,9 +210,9 @@ impl ObservationEmitter {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
     ) -> bool {
-        let Some(sender) = &self.sender else {
+        if self.sender.is_none() {
             return false;
-        };
+        }
         let Ok(context) = serde_json::from_str::<serde_json::Value>(context_json) else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -239,16 +240,7 @@ impl ObservationEmitter {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
         });
-        let line = event.to_string();
-        if line.len() > 16 * 1024 {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        if sender.try_send(line).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        true
+        self.send_line(event.to_string())
     }
 
     /// Encodes one shadow outcome event.
@@ -294,32 +286,25 @@ impl ObservationEmitter {
 
     /// Emits one bounded shadow outcome event without blocking the caller.
     pub fn emit_shadow_outcome(&self, request: &Request, outcome: &ShadowOutcome) -> bool {
-        let Some(sender) = &self.sender else {
-            return false;
-        };
-        let line = self.encode_shadow_outcome(request, outcome);
-        if line.len() > 16 * 1024 {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        if self.sender.is_none() {
             return false;
         }
-        if sender.try_send(line).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        true
+        self.send_line(self.encode_shadow_outcome(request, outcome))
     }
 
     /// Emits one primary routing decision event without blocking the caller.
     pub fn emit_decision(&self, request: &Request, observation: &DecisionObservation<'_>) -> bool {
+        if self.sender.is_none() {
+            return false;
+        }
+        self.send_line(self.encode_decision(request, observation))
+    }
+
+    fn send_line(&self, line: String) -> bool {
         let Some(sender) = &self.sender else {
             return false;
         };
-        let line = self.encode_decision(request, observation);
-        if line.len() > 16 * 1024 {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        if sender.try_send(line).is_err() {
+        if line.len() > MAX_EVENT_BYTES || sender.try_send(line).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
