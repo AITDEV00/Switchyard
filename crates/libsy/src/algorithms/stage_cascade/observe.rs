@@ -56,6 +56,30 @@ pub struct ObservationEmitter {
     dropped: Arc<AtomicU64>,
 }
 
+fn spawn_event_writer<W>(
+    receiver: mpsc::Receiver<String>,
+    dropped: Arc<AtomicU64>,
+    writer: Arc<parking_lot::Mutex<W>>,
+) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    W: Write + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("switchyard-observation".into())
+        .spawn(move || {
+            while let Ok(line) = receiver.recv() {
+                let mut handle = writer.lock();
+                if handle.write_all(line.as_bytes()).is_err()
+                    || handle.write_all(b"\n").is_err()
+                    || handle.flush().is_err()
+                {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
+        })
+}
+
 impl ObservationEmitter {
     /// Creates the emitter from environment configuration, when enabled.
     pub fn from_env() -> Option<Arc<Self>> {
@@ -78,21 +102,8 @@ impl ObservationEmitter {
         let (sender, receiver) = mpsc::sync_channel::<String>(CHANNEL_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = Arc::clone(&dropped);
-        let spawned = std::thread::Builder::new()
-            .name("switchyard-observation".into())
-            .spawn(move || {
-                let stdout = std::io::stdout();
-                let mut handle = stdout.lock();
-                while let Ok(line) = receiver.recv() {
-                    if handle.write_all(line.as_bytes()).is_err()
-                        || handle.write_all(b"\n").is_err()
-                    {
-                        writer_dropped.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
-                    let _ = handle.flush();
-                }
-            });
+        let writer = Arc::new(parking_lot::Mutex::new(std::io::stdout()));
+        let spawned = spawn_event_writer(receiver, writer_dropped, writer);
         if spawned.is_err() {
             return None;
         }
@@ -560,5 +571,52 @@ mod tests {
         let second = emitter.reference("agent", "abc");
         assert_ne!(first, second);
         assert_eq!(first, emitter.reference("session", "abc"));
+    }
+
+    #[test]
+    fn event_writer_releases_its_lock_between_events() {
+        struct AckWriter {
+            bytes: Vec<u8>,
+            flushed: mpsc::SyncSender<()>,
+        }
+
+        impl std::io::Write for AckWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                let _ = self.flushed.try_send(());
+                Ok(())
+            }
+        }
+
+        let (line_tx, line_rx) = mpsc::sync_channel(1);
+        let (flush_tx, flush_rx) = mpsc::sync_channel(1);
+        let writer = Arc::new(parking_lot::Mutex::new(AckWriter {
+            bytes: Vec::new(),
+            flushed: flush_tx,
+        }));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let handle = spawn_event_writer(line_rx, Arc::clone(&dropped), Arc::clone(&writer))
+            .expect("spawn writer");
+        line_tx.send("line".to_string()).expect("send line");
+        flush_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("writer flush");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if writer.try_lock().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "event writer held its writer lock while idle"
+            );
+            std::thread::yield_now();
+        }
+        drop(line_tx);
+        handle.join().expect("join writer");
     }
 }
