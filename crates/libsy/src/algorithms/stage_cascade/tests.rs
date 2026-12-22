@@ -1067,3 +1067,109 @@ async fn generic_n_tier_cascade_excludes_an_image_incapable_tier() -> Result<()>
     assert!(recorder.decision_calls.lock().is_empty());
     Ok(())
 }
+
+fn green_edit_request() -> Request {
+    let mut messages = vec![Message::text(Role::User, "fix the failing test")];
+    messages.push(Message::new(
+        Role::Assistant,
+        vec![ContentBlock::ToolCall(ToolCall {
+            id: "edit_1".to_string(),
+            name: "Edit".to_string(),
+            arguments: serde_json::json!({
+                "file_path": "src/lib.rs",
+                "old_string": "old",
+                "new_string": "new"
+            }),
+        })],
+    ));
+    messages.push(Message::new(
+        Role::Tool,
+        vec![ContentBlock::ToolResult(ToolResult {
+            tool_call_id: "edit_1".to_string(),
+            content: vec![ContentBlock::Text {
+                text: "edit applied".to_string(),
+            }],
+            is_error: None,
+        })],
+    ));
+    messages.push(Message::new(
+        Role::Assistant,
+        vec![ContentBlock::ToolCall(ToolCall {
+            id: "test_1".to_string(),
+            name: "Bash".to_string(),
+            arguments: serde_json::json!({"command": "cargo test"}),
+        })],
+    ));
+    messages.push(Message::new(
+        Role::Tool,
+        vec![ContentBlock::ToolResult(ToolResult {
+            tool_call_id: "test_1".to_string(),
+            content: vec![ContentBlock::Text {
+                text: "test result: ok. 3 passed; 0 failed".to_string(),
+            }],
+            is_error: None,
+        })],
+    ));
+    Request {
+        llm_request: LlmRequest {
+            model: Some("cascade".to_string()),
+            messages,
+            ..LlmRequest::default()
+        },
+        raw_request: None,
+        metadata: Some(Metadata {
+            session_id: Some("session-1".to_string()),
+            ..Default::default()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn generic_tier_deescalates_only_after_verified_recovery() -> Result<()> {
+    let algorithm = generic_cascade();
+    let recorder = Arc::new(Recorder::default());
+    let models = Arc::new(RuntimeModels::new(generic_runtime_models()));
+    let mut escalated = failing_tool_request(3);
+    escalated.metadata = Some(Metadata {
+        session_id: Some("session-1".to_string()),
+        ..Default::default()
+    });
+    let outcome = crate::drive(
+        algorithm.clone(),
+        escalated,
+        Arc::clone(&models),
+        recorder.serve(),
+    )
+    .await?;
+    assert_eq!(outcome.selected_model_id()?.as_str(), "balanced");
+
+    let idle = crate::drive(
+        algorithm.clone(),
+        session_request("continue"),
+        Arc::clone(&models),
+        recorder.serve(),
+    );
+    let outcome = idle.await?;
+    assert_eq!(
+        outcome.selected_model_id()?.as_str(),
+        "balanced",
+        "a no-signal turn must not de-escalate without verified recovery"
+    );
+
+    let first = crate::drive(
+        algorithm.clone(),
+        green_edit_request(),
+        Arc::clone(&models),
+        recorder.serve(),
+    );
+    assert_eq!(first.await?.selected_model_id()?.as_str(), "balanced");
+
+    let second = crate::drive(
+        algorithm,
+        green_edit_request(),
+        Arc::clone(&models),
+        recorder.serve(),
+    );
+    assert_eq!(second.await?.selected_model_id()?.as_str(), "fast");
+    Ok(())
+}

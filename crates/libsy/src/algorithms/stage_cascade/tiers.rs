@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use super::ledger::{SessionLedgerStore, classify_tool_signals};
 use super::plan::{StageCascadePlan, StageTierPlan};
 use crate::algorithms::fall_through::FallThrough;
 use crate::algorithms::llm_class::{LlmClassifierConfig, LlmTaskClassifier};
@@ -125,9 +126,25 @@ struct TierStageClassifier {
     mode: PickerMode,
     confidence_threshold: f64,
     capable_hold_turns: i64,
+    ledger: Arc<SessionLedgerStore>,
 }
 
 impl TierStageClassifier {
+    fn new(
+        plan: Arc<StageCascadePlan>,
+        mode: PickerMode,
+        confidence_threshold: f64,
+        capable_hold_turns: i64,
+    ) -> Self {
+        Self {
+            plan,
+            mode,
+            confidence_threshold,
+            capable_hold_turns,
+            ledger: Arc::new(SessionLedgerStore::default()),
+        }
+    }
+
     fn consume_hold<'a>(
         &self,
         state: &mut State,
@@ -210,11 +227,19 @@ impl TierStageClassifier {
             })
             .and_then(|id| eligible.iter().find(|tier| tier.id == id).copied())
             .unwrap_or(default);
+        let observation = classify_tool_signals(state.tool_signals.as_ref());
+        let ledger = self.ledger.record(request, &current.id, observation);
         let Some(signal) = state.tool_signals.clone() else {
             if has_hard_text_cue(request) {
                 return Ok((Classification::Ambiguous(vec![]), None));
             }
-            return self.resolved(driver, default, DecisionSource::NoSignal, None);
+            let selected =
+                if !current.judge_only && current.rank > default.rank && !ledger.recovery_ready() {
+                    current
+                } else {
+                    default
+                };
+            return self.resolved(driver, selected, DecisionSource::NoSignal, None);
         };
         let outcome = pick_tier(&signal, self.mode, self.confidence_threshold);
         match outcome {
@@ -231,16 +256,24 @@ impl TierStageClassifier {
                 } else {
                     source
                 };
+                let lower = if eligible.iter().any(|tier| tier.id == default.id) {
+                    default
+                } else {
+                    *eligible.first().unwrap_or(&current)
+                };
                 let proposed = if wants_escalation {
                     eligible
                         .iter()
                         .copied()
                         .find(|tier| tier.rank > current.rank)
                         .unwrap_or(current)
-                } else if eligible.iter().any(|tier| tier.id == default.id) {
-                    default
+                } else if !current.judge_only
+                    && current.rank > lower.rank
+                    && !ledger.recovery_ready()
+                {
+                    current
                 } else {
-                    *eligible.first().unwrap_or(&current)
+                    lower
                 };
                 let (selected, source) = if wants_escalation
                     && source != DecisionSource::Override
@@ -443,12 +476,12 @@ pub(crate) fn build_tiered_route(config: StageRouterConfig) -> Result<FallThroug
             .unwrap_or(crate::algorithms::util::tool_signals::DEFAULT_RECENT_WINDOW),
         tool_semantics: config.tool_semantics,
     };
-    let classifier = Arc::new(TierStageClassifier {
-        plan: Arc::new(plan.clone()),
-        mode: config.mode,
-        confidence_threshold: config.confidence_threshold,
-        capable_hold_turns: config.capable_hold_turns,
-    });
+    let classifier = Arc::new(TierStageClassifier::new(
+        Arc::new(plan.clone()),
+        config.mode,
+        config.confidence_threshold,
+        config.capable_hold_turns,
+    ));
     let mut route = FallThrough::new_with_state()
         .with_name("stage_cascade")
         .with_processor(Arc::new(signals))
