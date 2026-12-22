@@ -351,6 +351,7 @@ impl PyTaskClassifierConfig {
                     },
                     apply_cutoff_to: apply_cutoff_to.unwrap_or(defaults.apply_cutoff_to),
                     tiers: None,
+                    judge_deadline_ms: None,
                 }),
                 ..TaskClassifierConfig::default()
             },

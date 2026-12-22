@@ -116,6 +116,7 @@ struct CapabilityClassifierRouteConfig {
     classify_trigger: ClassifyTrigger,
     message_hash_fallback: bool,
     recent_turn_window: Option<usize>,
+    judge_deadline_ms: Option<u64>,
 }
 
 impl CapabilityClassifierRouteConfig {
@@ -130,6 +131,7 @@ impl CapabilityClassifierRouteConfig {
                     choices: judge.choices.unwrap_or(defaults.choices),
                     apply_cutoff_to: judge.apply_cutoff_to.unwrap_or(defaults.apply_cutoff_to),
                     tiers: None,
+                    judge_deadline_ms: self.judge_deadline_ms,
                 })
             }
         };
@@ -972,6 +974,7 @@ impl StageClassifierConfig {
             .clone()
             .or_else(|| Some(CASCADE_INSTRUCTIONS.to_string()));
         judge.tiers = Some(tiers);
+        judge.judge_deadline_ms = self.judge_deadline_ms;
         Ok(LlmFallback {
             target: Some(resolve_target_model_id(route_name, &self.target, targets)?),
             config,
@@ -1766,7 +1769,6 @@ impl LlmClassifierRouteConfig {
                         || prompt.is_some()
                         || *response_format_type != ClassifierResponseFormat::JsonSchema
                         || *max_output_tokens != default_classifier_max_output_tokens()
-                        || judge_deadline_ms.is_some()
                     {
                         return Err(AlgorithmConfigError::new(format!(
                             "llm_classifier route {route_name}: decision cannot use LLM judge settings; use decision.cutoff and decision.instructions"
@@ -1806,6 +1808,7 @@ impl LlmClassifierRouteConfig {
                         classify_trigger: *classify_trigger,
                         message_hash_fallback: *message_hash_fallback,
                         recent_turn_window: *recent_turn_window,
+                        judge_deadline_ms: *judge_deadline_ms,
                     },
                 ))
             }

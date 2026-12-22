@@ -63,6 +63,7 @@ fn tiered_judge() -> DecisionJudgeConfig {
         instructions: Some("pick a tier".into()),
         cutoff: None,
         tiers: Some(tier_map()),
+        judge_deadline_ms: None,
     }
 }
 
@@ -321,9 +322,13 @@ async fn the_selected_tier_answers_with_exactly_one_leaf_call() {
         let recorder = Arc::new(Recorder::default());
         recorder.select(choice);
         let algorithm = cascade();
-        let (selected, response) = drive(algorithm, session_request("answer this turn"), &recorder)
-            .await
-            .expect("drive succeeds");
+        let (selected, response) = drive(
+            algorithm,
+            session_request("debug this concurrent scheduler bug"),
+            &recorder,
+        )
+        .await
+        .expect("drive succeeds");
         assert_eq!(
             recorder.model_calls.lock().as_slice(),
             [choice.to_string()],
@@ -372,7 +377,7 @@ async fn tool_signal_escalation_lands_on_capable_even_when_the_judge_prefers_rea
 
 #[tokio::test]
 async fn an_unavailable_classifier_falls_open_like_a_stage_router() {
-    let request = session_request("explain this function in one sentence");
+    let request = session_request("debug this function's race condition");
     let cascade_recorder = Arc::new(Recorder::default());
     cascade_recorder.fail_decisions();
     let cascade_selected = answer_target(cascade(), request.clone(), &cascade_recorder).await;
@@ -746,4 +751,128 @@ async fn a_reasoner_only_vision_chain_offers_only_reasoner_candidates() {
         vec![target(REASONER)],
         "a reasoner-only vision chain has no other eligible candidate"
     );
+}
+
+fn with_capacity_header(mut request: Request, snapshot: &str) -> Request {
+    let headers = request
+        .metadata
+        .get_or_insert_with(Metadata::default)
+        .http_headers
+        .get_or_insert_with(http::HeaderMap::new);
+    headers.insert(
+        "x-switchyard-tier-capacity",
+        http::HeaderValue::from_str(snapshot).expect("valid header"),
+    );
+    request
+}
+
+#[tokio::test]
+async fn ordinary_turn_skips_the_judge_without_a_routing_signal() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let selected = answer_target(
+        cascade(),
+        session_request("summarize the meeting notes"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(selected, EFFICIENT);
+    assert!(
+        recorder.decision_calls.lock().is_empty(),
+        "a turn with no routing signal must not pay for the judge"
+    );
+}
+
+#[tokio::test]
+async fn decision_verdicts_are_cached_for_an_unchanged_conversation() {
+    let algorithm = cascade();
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let first = answer_target(
+        algorithm.clone(),
+        session_request("debug this concurrent scheduler bug"),
+        &recorder,
+    )
+    .await;
+    let second = answer_target(
+        algorithm.clone(),
+        session_request("debug this concurrent scheduler bug"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(first, CAPABLE);
+    assert_eq!(second, CAPABLE);
+    assert_eq!(recorder.decision_calls.lock().len(), 1);
+
+    recorder.select(EFFICIENT);
+    let mut changed = session_request("debug this concurrent scheduler bug");
+    changed
+        .llm_request
+        .messages
+        .push(Message::text(Role::User, "debug the lock ordering"));
+    let third = answer_target(algorithm, changed, &recorder).await;
+    assert_eq!(third, EFFICIENT);
+    assert_eq!(recorder.decision_calls.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_decision_call_opens_a_cooldown_for_following_turns() {
+    let algorithm = cascade();
+    let recorder = Arc::new(Recorder::default());
+    recorder.fail_decisions();
+    let first = answer_target(
+        algorithm.clone(),
+        session_request("debug this concurrent scheduler bug"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(first, EFFICIENT);
+    assert_eq!(recorder.decision_calls.lock().len(), 1);
+
+    let mut next = session_request("debug this concurrent scheduler bug");
+    next.llm_request
+        .messages
+        .push(Message::text(Role::User, "try another approach"));
+    let second = answer_target(algorithm, next, &recorder).await;
+    assert_eq!(second, EFFICIENT);
+    assert_eq!(
+        recorder.decision_calls.lock().len(),
+        1,
+        "the breaker must skip the judge while the failure cooldown is active"
+    );
+}
+
+#[tokio::test]
+async fn saturated_capable_tier_downgrades_an_optional_judge_escalation() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let request = with_capacity_header(
+        session_request("debug this concurrent scheduler bug"),
+        r#"{"tiers":{"capable":{"healthy":true,"rho":0.95,"headroom":0.05}}}"#,
+    );
+    let selected = answer_target(cascade(), request, &recorder).await;
+    assert_eq!(selected, EFFICIENT);
+}
+
+#[tokio::test]
+async fn healthy_capable_tier_keeps_the_judge_escalation() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let request = with_capacity_header(
+        session_request("debug this concurrent scheduler bug"),
+        r#"{"tiers":{"capable":{"healthy":true,"rho":0.20,"headroom":0.80}}}"#,
+    );
+    let selected = answer_target(cascade(), request, &recorder).await;
+    assert_eq!(selected, CAPABLE);
+}
+
+#[tokio::test]
+async fn saturated_capable_tier_still_serves_a_hard_signal_override() {
+    let recorder = Arc::new(Recorder::default());
+    let request = with_capacity_header(
+        failing_tool_request(3),
+        r#"{"tiers":{"capable":{"healthy":true,"rho":0.95,"headroom":0.05}}}"#,
+    );
+    let selected = answer_target(cascade(), request, &recorder).await;
+    assert_eq!(selected, CAPABLE);
 }

@@ -4,18 +4,22 @@
 //! Route capable or efficient by applying a cutoff to a decision model's choice
 //! probability, or take the category a decision service selects.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use switchyard_protocol::{
     Category, ChoiceOption, DecisionKind, DecisionQuestion, DecisionRequest, DecisionValue,
-    Message, ModelId, Request, Response, Role,
+    LlmClientError, Message, ModelId, Request, Response, Role,
 };
 
 use crate::algorithms::llm_class::TaskInput;
 use crate::algorithms::util::affinity::ClassifyTrigger;
+use crate::algorithms::util::capacity;
 use crate::algorithms::util::llm_judge::{libsy_error_reason, report_fail_open};
 use crate::algorithms::util::robustness::safe_error_summary;
 use crate::{Classification, Classifier, Driver, LibsyError, Result, Score, State};
@@ -25,6 +29,10 @@ const DEFAULT_TURN_WINDOW: usize = 10;
 
 /// Route capable when the `apply_cutoff_to` probability is above this.
 const DEFAULT_CUTOFF: f64 = 0.6;
+
+const MAX_CACHE_ENTRIES: usize = 1024;
+const CACHE_TTL: Duration = Duration::from_secs(300);
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Question ID for the routing choice.
 pub(super) const ROUTE: &str = "route";
@@ -94,6 +102,8 @@ pub struct DecisionJudgeConfig {
     /// cutoff. The map keys are the choice IDs, exactly the tier names the
     /// route's targets are named for; the cascade asks for all of them.
     pub tiers: Option<BTreeMap<String, Category>>,
+    /// Whole-consultation deadline for the decision call in milliseconds.
+    pub judge_deadline_ms: Option<u64>,
 }
 
 impl Default for DecisionJudgeConfig {
@@ -113,6 +123,7 @@ impl Default for DecisionJudgeConfig {
             ],
             apply_cutoff_to: CAPABLE_FIRST.into(),
             tiers: None,
+            judge_deadline_ms: None,
         }
     }
 }
@@ -154,8 +165,25 @@ impl DecisionJudgeConfig {
                 message: "decision tier choices must all name a choice".into(),
             });
         }
+        if self.judge_deadline_ms == Some(0) {
+            return Err(LibsyError::AlgorithmError {
+                message: "decision judge_deadline_ms must be at least 1".into(),
+            });
+        }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug)]
+enum CachedDecision {
+    Tier(Category),
+    Score(f64),
+}
+
+#[derive(Default)]
+struct DecisionRuntime {
+    cache: HashMap<u64, (CachedDecision, Instant)>,
+    cooldown_until: Option<Instant>,
 }
 
 pub(super) struct DecisionClassifier {
@@ -164,6 +192,8 @@ pub(super) struct DecisionClassifier {
     omit_inline_instructions: bool,
     fail_open: bool,
     question: DecisionQuestion,
+    judge_deadline_ms: Option<u64>,
+    runtime: Mutex<DecisionRuntime>,
 }
 
 impl DecisionClassifier {
@@ -174,6 +204,7 @@ impl DecisionClassifier {
         omit_inline_instructions: bool,
     ) -> Result<Self> {
         input.recent_turn_window.get_or_insert(DEFAULT_TURN_WINDOW);
+        let judge_deadline_ms = config.judge_deadline_ms;
         let question = choice_question(
             config
                 .instructions
@@ -187,7 +218,102 @@ impl DecisionClassifier {
             omit_inline_instructions,
             fail_open,
             question,
+            judge_deadline_ms,
+            runtime: Mutex::new(DecisionRuntime::default()),
         })
+    }
+
+    fn cache_key(&self, request: &Request, judge: &ModelId) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        format!("{:?}", request.llm_request.messages).hash(&mut hasher);
+        format!("{:?}", self.question).hash(&mut hasher);
+        judge.as_str().hash(&mut hasher);
+        self.input.recent_turn_window.hash(&mut hasher);
+        format!(
+            "{:?}|{:?}|{}",
+            self.config.tiers, self.config.cutoff, self.config.apply_cutoff_to
+        )
+        .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn cache_get(&self, key: u64) -> Option<CachedDecision> {
+        let mut runtime = self.runtime.lock();
+        let now = Instant::now();
+        if let Some((decision, created)) = runtime.cache.get(&key) {
+            if now.duration_since(*created) < CACHE_TTL {
+                return Some(decision.clone());
+            }
+            runtime.cache.remove(&key);
+        }
+        None
+    }
+
+    fn cache_put(&self, key: u64, decision: CachedDecision) {
+        let mut runtime = self.runtime.lock();
+        let now = Instant::now();
+        runtime
+            .cache
+            .retain(|_, (_, created)| now.duration_since(*created) < CACHE_TTL);
+        if runtime.cache.len() >= MAX_CACHE_ENTRIES && !runtime.cache.contains_key(&key) {
+            runtime.cache.clear();
+        }
+        runtime.cache.insert(key, (decision, now));
+    }
+
+    fn in_cooldown(&self) -> bool {
+        self.runtime
+            .lock()
+            .cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn note_failure(&self) {
+        self.runtime.lock().cooldown_until = Some(Instant::now() + FAILURE_COOLDOWN);
+    }
+
+    fn note_success(&self) {
+        self.runtime.lock().cooldown_until = None;
+    }
+
+    async fn bounded<T>(
+        &self,
+        judge: &ModelId,
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        match self.judge_deadline_ms {
+            None => future.await,
+            Some(deadline_ms) => {
+                match tokio::time::timeout(Duration::from_millis(deadline_ms), future).await {
+                    Ok(result) => result,
+                    Err(_) => Err(LibsyError::client_call(
+                        judge.clone(),
+                        LlmClientError::Timeout {
+                            source: Box::new(std::io::Error::other(format!(
+                                "decision judge exceeded judge_deadline_ms of {deadline_ms}ms"
+                            ))),
+                        },
+                    )),
+                }
+            }
+        }
+    }
+
+    fn category_response(
+        &self,
+        driver: &Driver,
+        category: Category,
+        evidence: Value,
+    ) -> Result<(Classification, Option<Response>)> {
+        let target = driver.first_model_for(&category)?.clone();
+        let selected = Score {
+            target,
+            confidence: 1.0,
+            category: Some(category),
+        };
+        driver.record_judgment(Some(selected.clone()), Some(evidence.clone()));
+        driver.set_evidence(evidence);
+        Ok((Classification::Scores(vec![selected]), None))
     }
 
     async fn try_score(
@@ -274,17 +400,45 @@ impl Classifier for DecisionClassifier {
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
         let judge = driver.first_model_for(&Category::Judge)?;
-        let capable = driver.first_model_for(&Category::Capable)?;
-        let efficient = driver.first_model_for(&Category::Efficient)?;
         let mut messages = self.input.messages(request);
         if self.omit_inline_instructions {
             messages.retain(|message| !matches!(message.role, Role::System | Role::Developer));
         }
         let decision = route_request(&messages, &self.question)?;
+        let cache_key = self.cache_key(request, judge);
+        if self.in_cooldown() {
+            if self.fail_open {
+                return Ok(unavailable(
+                    driver,
+                    judge,
+                    "decision judge cooling down after a recent failure".into(),
+                    "cooldown",
+                ));
+            }
+            return Err(LibsyError::client_call(
+                judge.clone(),
+                LlmClientError::General("decision judge cooling down".into()),
+            ));
+        }
         if self.config.tiers.is_some() {
-            let category = match self.try_select_tier(decision, driver, judge).await {
-                Ok(category) => category,
+            if let Some(CachedDecision::Tier(category)) = self.cache_get(cache_key) {
+                let category = capacity::clamp_category(request, driver, category);
+                let evidence = json!({
+                    "source": "decision_cache",
+                    "verdict": category.as_str(),
+                });
+                return self.category_response(driver, category, evidence);
+            }
+            let category = match self
+                .bounded(judge, self.try_select_tier(decision, driver, judge))
+                .await
+            {
+                Ok(category) => {
+                    self.note_success();
+                    category
+                }
                 Err(error) if self.fail_open => {
+                    self.note_failure();
                     return Ok(unavailable(
                         driver,
                         judge,
@@ -292,12 +446,33 @@ impl Classifier for DecisionClassifier {
                         libsy_error_reason(&error),
                     ));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.note_failure();
+                    return Err(error);
+                }
             };
-            let target = driver.first_model_for(&category)?;
+            self.cache_put(cache_key, CachedDecision::Tier(category.clone()));
+            let category = capacity::clamp_category(request, driver, category);
             let evidence = json!({
                 "source": "decision_classifier",
                 "verdict": category.as_str(),
+            });
+            return self.category_response(driver, category, evidence);
+        }
+        if let Some(CachedDecision::Score(score)) = self.cache_get(cache_key) {
+            let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);
+            let raw_category = if score > cutoff {
+                Category::Capable
+            } else {
+                Category::Efficient
+            };
+            let category = capacity::clamp_category(request, driver, raw_category);
+            let target = driver.first_model_for(&category)?.clone();
+            let evidence = json!({
+                "source": "decision_cache",
+                "verdict": category.as_str(),
+                "capable_score": score,
+                "capable_threshold": cutoff,
             });
             let selected = Score {
                 target: target.clone(),
@@ -308,9 +483,16 @@ impl Classifier for DecisionClassifier {
             driver.set_evidence(evidence);
             return Ok((Classification::Scores(vec![selected]), None));
         }
-        let score = match self.try_score(decision, driver, judge).await {
-            Ok(score) => score,
+        let score = match self
+            .bounded(judge, self.try_score(decision, driver, judge))
+            .await
+        {
+            Ok(score) => {
+                self.note_success();
+                score
+            }
             Err(error) if self.fail_open => {
+                self.note_failure();
                 return Ok(unavailable(
                     driver,
                     judge,
@@ -318,14 +500,20 @@ impl Classifier for DecisionClassifier {
                     libsy_error_reason(&error),
                 ));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.note_failure();
+                return Err(error);
+            }
         };
+        self.cache_put(cache_key, CachedDecision::Score(score));
         let cutoff = self.config.cutoff.unwrap_or(DEFAULT_CUTOFF);
-        let (target, category) = if score > cutoff {
-            (capable, Category::Capable)
+        let raw_category = if score > cutoff {
+            Category::Capable
         } else {
-            (efficient, Category::Efficient)
+            Category::Efficient
         };
+        let category = capacity::clamp_category(request, driver, raw_category.clone());
+        let target = driver.first_model_for(&category)?.clone();
         let evidence = json!({
             "source": "decision_classifier",
             "verdict": category.as_str(),
@@ -510,9 +698,16 @@ mod tests {
             (
                 DecisionJudgeConfig {
                     apply_cutoff_to: "missing".into(),
-                    ..defaults
+                    ..defaults.clone()
                 },
                 "decision apply_cutoff_to must name a choice: missing",
+            ),
+            (
+                DecisionJudgeConfig {
+                    judge_deadline_ms: Some(0),
+                    ..defaults
+                },
+                "decision judge_deadline_ms must be at least 1",
             ),
         ] {
             assert!(

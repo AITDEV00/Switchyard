@@ -21,8 +21,10 @@ use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use serde::Deserialize;
 
-use super::affinity::has_new_user_turn;
+use super::affinity::{has_new_user_turn, is_user_turn};
+use super::capacity;
 use super::prompts;
+use super::request_facts::RequestCapabilityFacts;
 use super::tool_signals::{ToolSignalProcessor, ToolSignals};
 use crate::Result;
 use crate::core::algorithm::Driver;
@@ -155,6 +157,59 @@ pub(crate) fn fall_open_tier(state: &State) -> Option<Tier> {
     }
 }
 
+const HARD_TEXT_CUES: &[&str] = &[
+    "debug",
+    "bug",
+    "race",
+    "concurren",
+    "deadlock",
+    "prove",
+    "proof",
+    "derive",
+    "theorem",
+    "algorithm",
+    "complex",
+    "refactor",
+    "multi-file",
+    "root cause",
+    "analyz",
+    "constraint",
+    "math",
+    "reasoning",
+    "optimiz",
+    "architect",
+    "implement",
+    "failing",
+    "fix",
+    "error",
+    "panic",
+    "crash",
+    "memory leak",
+];
+
+fn has_hard_text_cue(request: &Request) -> bool {
+    let Some(message) = request
+        .llm_request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| is_user_turn(message))
+    else {
+        return false;
+    };
+    let text = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            switchyard_protocol::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    HARD_TEXT_CUES.iter().any(|cue| text.contains(cue))
+}
+
 /// What produced a decision — for stats and explainability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecisionSource {
@@ -170,6 +225,10 @@ pub enum DecisionSource {
     Ambiguous,
     /// An LLM classifier behind the signals decided the turn.
     LlmClassifier,
+    /// Capacity headroom kept the turn off a saturated higher tier.
+    CapacityDenied,
+    /// The turn had no routing signal, so it landed on the picker's default tier.
+    NoSignal,
     /// Nothing resolved the turn, so it landed on the picker's default tier.
     FallOpen,
 }
@@ -184,6 +243,8 @@ impl DecisionSource {
             Self::Dimensions => "dimensions",
             Self::Ambiguous => "ambiguous",
             Self::LlmClassifier => "llm-classifier",
+            Self::CapacityDenied => "capacity_denied",
+            Self::NoSignal => "no_signal",
             Self::FallOpen => "fall_open",
         }
     }
@@ -342,13 +403,34 @@ pub fn score_signal(signal: &ToolSignals) -> ScoreResult {
     } else {
         0.0
     };
+    let clean_verification =
+        if signal.tests_passed && !signal.edits_since_verification && d.severity == 0.0 {
+            CLEAN_PRODUCTION_WEIGHT
+        } else {
+            0.0
+        };
+    let loop_pressure = f64::from(
+        u8::from(signal.loop_repeated_result)
+            + u8::from(signal.loop_repeated_call)
+            + u8::from(signal.loop_alternating)
+            + u8::from(signal.loop_error_streak)
+            + u8::from(signal.same_file_churn),
+    );
+    let verification_pressure = f64::from(u8::from(
+        signal.verification_failed && signal.edits_since_verification,
+    ));
     // Error axis (severity, spinning, exploring → +capable) minus the production
     // axis (→ −efficient). Each maxed signal is one SIGNAL_UNIT; severity is
     // normalised by its hard cap so it lands there too.
     let raw = SIGNAL_UNIT
-        * (d.severity / HARD_SEVERITY + d.spinning + d.exploring
+        * (d.severity / HARD_SEVERITY
+            + d.spinning
+            + d.exploring
+            + loop_pressure
+            + verification_pressure
             - PRODUCTION_WEIGHT * d.production_intensity
-            - clean_production);
+            - clean_production
+            - clean_verification);
     let score = (SCORE_GAIN * raw).tanh();
     ScoreResult {
         score,
@@ -361,6 +443,8 @@ enum OverrideReason {
     RepeatedFailure,
     CriticalError,
     Compaction,
+    LoopDetected,
+    VerificationFailed,
 }
 
 impl OverrideReason {
@@ -369,6 +453,8 @@ impl OverrideReason {
             Self::RepeatedFailure => "repeated_failure",
             Self::CriticalError => "critical_error",
             Self::Compaction => "compaction",
+            Self::LoopDetected => "loop_detected",
+            Self::VerificationFailed => "verification_failed",
         }
     }
 }
@@ -384,9 +470,19 @@ fn override_reason(signal: &ToolSignals) -> Option<OverrideReason> {
     if signal.severity >= SEVERITY_CRITICAL {
         return Some(OverrideReason::CriticalError);
     }
-    signal
-        .repeated_failure
-        .then_some(OverrideReason::RepeatedFailure)
+    if signal.repeated_failure {
+        return Some(OverrideReason::RepeatedFailure);
+    }
+    if signal.loop_repeated_result
+        || signal.loop_repeated_call
+        || signal.loop_alternating
+        || signal.loop_error_streak
+        || signal.same_file_churn
+    {
+        return Some(OverrideReason::LoopDetected);
+    }
+    (signal.verification_failed && signal.edits_since_verification)
+        .then_some(OverrideReason::VerificationFailed)
 }
 
 /// Decide a turn's tier from its signal.
@@ -404,6 +500,15 @@ pub fn pick_tier(signal: &ToolSignals, mode: PickerMode, confidence_threshold: f
     // 1. Escalate — a hard reason to go capable, ahead of everything else.
     if override_reason(signal).is_some() {
         return resolved(Tier::Capable, DecisionSource::Override, 0.5, Some(1.0));
+    }
+
+    if !signal.has_routing_signal() {
+        return resolved(
+            mode.default_tier(),
+            DecisionSource::NoSignal,
+            0.5,
+            Some(0.0),
+        );
     }
 
     // 2. Scorer — no hard reason, so weigh error vs production.
@@ -745,9 +850,24 @@ impl Classifier for StageClassifier {
             ),
         ] {
             if Self::consume_hold(state, &Self::agent_key(request, key)) {
+                let mut category = category;
+                let mut source = source;
+                let mut capacity_denied = false;
+                if category == Category::Capable
+                    && capacity::allows_escalation(request, "capable") == Some(false)
+                    && !driver.models_for(&Category::Efficient).is_empty()
+                {
+                    category = Category::Efficient;
+                    source = DecisionSource::CapacityDenied;
+                    capacity_denied = true;
+                }
                 let target = driver.first_model_for(&category)?.clone();
                 record_routing_decision(source, driver.provider_model(&target));
-                driver.set_evidence(serde_json::json!({"source": source.as_str()}));
+                let mut evidence = serde_json::json!({"source": source.as_str()});
+                if capacity_denied {
+                    evidence["capacity_denied"] = serde_json::json!(true);
+                }
+                driver.set_evidence(evidence);
                 return Ok((
                     Classification::Scores(vec![Score {
                         target,
@@ -778,6 +898,24 @@ impl Classifier for StageClassifier {
                 probability,
                 confidence,
             } => {
+                if source == DecisionSource::NoSignal
+                    && (has_hard_text_cue(request)
+                        || RequestCapabilityFacts::of(&request.llm_request).has_images)
+                {
+                    return Ok((Self::abstain(), None));
+                }
+                let mut tier = tier;
+                let mut source = source;
+                let mut capacity_denied = false;
+                if tier == Tier::Capable
+                    && source != DecisionSource::Override
+                    && capacity::allows_escalation(request, "capable") == Some(false)
+                    && !driver.models_for(&Category::Efficient).is_empty()
+                {
+                    tier = Tier::Efficient;
+                    source = DecisionSource::CapacityDenied;
+                    capacity_denied = true;
+                }
                 let category = match tier {
                     Tier::Capable => Category::Capable,
                     Tier::Efficient => Category::Efficient,
@@ -807,7 +945,7 @@ impl Classifier for StageClassifier {
                 // is the only branch whose tier the signals actually chose — an
                 // ambiguous turn is decided further down the cascade.
                 self.apply_handoff_note(request, tier, source);
-                let evidence = match (source, confidence) {
+                let mut evidence = match (source, confidence) {
                     (DecisionSource::Dimensions, Some(confidence)) => serde_json::json!({
                         "source": source.as_str(),
                         "confidence": confidence,
@@ -815,6 +953,9 @@ impl Classifier for StageClassifier {
                     }),
                     _ => serde_json::json!({"source": source.as_str()}),
                 };
+                if capacity_denied {
+                    evidence["capacity_denied"] = serde_json::json!(true);
+                }
                 driver.set_evidence(evidence);
                 // Prefer pick_tier's own confidence (e.g. 1.0 for an Override)
                 // over re-deriving it from the neutral 0.5 placeholder.
@@ -1024,13 +1165,17 @@ mod tests {
     }
 
     #[test]
-    fn quiet_signal_falls_open_to_default() {
+    fn quiet_signal_falls_open_to_default_without_consulting_the_classifier() {
         let signal = signal_from(json!([{"role": "user", "content": "hi"}]));
         match pick_tier(&signal, PickerMode::EfficientFirst, 0.5) {
-            PickOutcome::ConsultClassifier { default_tier, .. } => {
-                assert_eq!(default_tier, Tier::Efficient);
+            PickOutcome::Resolved {
+                tier,
+                source: DecisionSource::NoSignal,
+                ..
+            } => {
+                assert_eq!(tier, Tier::Efficient);
             }
-            other => panic!("expected consult-classifier, got {other:?}"),
+            other => panic!("expected no-signal resolution, got {other:?}"),
         }
     }
 
@@ -1264,7 +1409,10 @@ mod tests {
                 .score(&mut state, &mut Request::default(), &driver)
                 .await?;
             assert_eq!(classification.0.argmax(false)?.unwrap().target, "strong");
-            state.tool_signals = Some(ToolSignals::default());
+            state.tool_signals = Some(ToolSignals {
+                severity: 0.3,
+                ..Default::default()
+            });
         }
 
         let classification = classifier
@@ -1314,7 +1462,10 @@ mod tests {
         };
         classifier.score(&mut state, &mut parent, &driver).await?;
 
-        state.tool_signals = Some(ToolSignals::default());
+        state.tool_signals = Some(ToolSignals {
+            severity: 0.3,
+            ..Default::default()
+        });
         let mut child = Request {
             metadata: Some(Metadata {
                 agent_id: Some("child".to_string()),
@@ -1341,7 +1492,10 @@ mod tests {
         classifier
             .score(&mut state, &mut Request::default(), &driver)
             .await?;
-        state.tool_signals = Some(ToolSignals::default());
+        state.tool_signals = Some(ToolSignals {
+            severity: 0.3,
+            ..Default::default()
+        });
 
         let classification = classifier
             .score(&mut state, &mut Request::default(), &driver)
@@ -1395,8 +1549,11 @@ mod tests {
 
     #[tokio::test]
     async fn classifier_falls_open_to_default_and_records_it() -> Result<()> {
-        // A quiet signal corroborates neither axis, so the scorer abstains.
-        let mut state = state_with(ToolSignals::default());
+        // A soft error corroborates neither axis, so the scorer abstains.
+        let mut state = state_with(ToolSignals {
+            severity: 0.3,
+            ..Default::default()
+        });
         let classification = StageClassifier::new(PickerMode::EfficientFirst, 0.5)
             .score(&mut state, &mut Request::default(), &driver())
             .await?;
@@ -1550,9 +1707,12 @@ mod tests {
 
     #[tokio::test]
     async fn no_note_on_an_ambiguous_turn() -> Result<()> {
-        // A quiet signal falls open: the cascade, not these signals, picks the
+        // A soft signal falls open: the cascade, not these signals, picks the
         // tier, so there is no signal-driven handover to narrate.
-        let mut state = state_with(ToolSignals::default());
+        let mut state = state_with(ToolSignals {
+            severity: 0.3,
+            ..Default::default()
+        });
         let mut request = request();
 
         let classification = noting_classifier(PickerMode::CapableFirst)

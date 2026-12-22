@@ -397,6 +397,23 @@ pub struct ToolSignals {
     /// picker uses this to force + hold the strong tier. Self-latching: the summary
     /// stays in the context prefix on every subsequent turn.
     pub compacted: bool,
+    /// The same tool call returned the same result at least three times in the
+    /// recent trajectory window, even when the call itself reported success.
+    pub loop_repeated_result: bool,
+    /// The same canonical tool call appeared at least five times in the recent
+    /// trajectory window.
+    pub loop_repeated_call: bool,
+    /// Recent tool calls repeat an A-B-A-B-A-B pattern.
+    pub loop_alternating: bool,
+    /// The trailing tool steps contain at least three hard errors.
+    pub loop_error_streak: bool,
+    /// One edited path appears at least five times in the recent window.
+    pub same_file_churn: bool,
+    /// Edits exist after the latest green verification command, or no green
+    /// verification exists after the latest edit.
+    pub edits_since_verification: bool,
+    /// The latest verification attempt after the most recent edit failed.
+    pub verification_failed: bool,
 }
 
 impl ToolSignals {
@@ -420,6 +437,36 @@ impl ToolSignals {
             semantics,
             false,
         )
+    }
+
+    /// Whether the turn has enough evidence for the stage scorer to make a
+    /// routing decision without paying for an LLM judge. A tool-less prompt or a
+    /// shallow read-only turn has no routing signal; ordinary work falls open to
+    /// the picker default, while explicit hard prompts can still consult the
+    /// classifier.
+    pub fn has_routing_signal(&self) -> bool {
+        let deep_exploring = self.turn_depth >= 8
+            && (self.recent_read_count > 0 || self.recent_todowrite_count > 0)
+            && self.recent_write_count == 0
+            && self.recent_edit_count == 0
+            && self.recent_new_count == 0;
+        self.severity > 0.0
+            || self.repeated_failure
+            || self.compacted
+            || self.tests_passed
+            || self.edit_count > 0
+            || self.write_count > 0
+            || self.recent_edit_count > 0
+            || self.recent_write_count > 0
+            || self.recent_new_count > 0
+            || self.loop_repeated_result
+            || self.loop_repeated_call
+            || self.loop_alternating
+            || self.loop_error_streak
+            || self.same_file_churn
+            || self.edits_since_verification
+            || self.verification_failed
+            || deep_exploring
     }
 }
 
@@ -1383,7 +1430,294 @@ fn extract_tool_signals_with_window_and_semantics(
     signal.compacted = request.llm_request.has_compaction;
     signal.tool_result_count = u32::try_from(tool_result_count).unwrap_or(u32::MAX);
     signal.assistant_turn_count = u32::try_from(assistant_turn_count).unwrap_or(u32::MAX);
+    let trajectory = extract_trajectory_signals(messages, start, semantics);
+    signal.loop_repeated_result = trajectory.loop_repeated_result;
+    signal.loop_repeated_call = trajectory.loop_repeated_call;
+    signal.loop_alternating = trajectory.loop_alternating;
+    signal.loop_error_streak = trajectory.loop_error_streak;
+    signal.same_file_churn = trajectory.same_file_churn;
+    signal.edits_since_verification = trajectory.edits_since_verification;
+    signal.verification_failed = trajectory.verification_failed;
     signal
+}
+
+#[derive(Default)]
+struct TrajectorySignals {
+    loop_repeated_result: bool,
+    loop_repeated_call: bool,
+    loop_alternating: bool,
+    loop_error_streak: bool,
+    same_file_churn: bool,
+    edits_since_verification: bool,
+    verification_failed: bool,
+}
+
+struct TrajectoryStep {
+    signature: String,
+    result: String,
+    is_error: bool,
+    mutated_path: Option<String>,
+    verification: bool,
+}
+
+fn extract_trajectory_signals(
+    messages: &[switchyard_protocol::Message],
+    start: usize,
+    semantics: &ToolSemantics,
+) -> TrajectorySignals {
+    let mut pending_by_id: std::collections::HashMap<
+        String,
+        (String, Option<String>, Option<String>),
+    > = std::collections::HashMap::new();
+    let mut pending_fifo: std::collections::VecDeque<(String, Option<String>, Option<String>)> =
+        std::collections::VecDeque::new();
+    let mut steps = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if index < start {
+            continue;
+        }
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolCall(call) => {
+                    let decoded = call
+                        .arguments
+                        .as_str()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                    let arguments = decoded.as_ref().unwrap_or(&call.arguments);
+                    let command_field = command_of(arguments);
+                    let semantic =
+                        classify_tool_call_with_semantics(&call.name, command_field, semantics);
+                    let command = command_field.and_then(command_text);
+                    let mutated_path = match semantic {
+                        ToolSemantic::Mutate(_) => file_path_of(arguments),
+                        _ => None,
+                    };
+                    let signature = format!(
+                        "{}|{}",
+                        call.name.to_ascii_lowercase(),
+                        canonical_json(arguments)
+                    );
+                    let info = (signature, mutated_path, command);
+                    if call.id.is_empty() {
+                        pending_fifo.push_back(info);
+                    } else {
+                        pending_by_id.insert(call.id.clone(), info);
+                    }
+                }
+                ContentBlock::ToolResult(result) => {
+                    let info = if !result.tool_call_id.is_empty() {
+                        pending_by_id.remove(result.tool_call_id.as_str())
+                    } else {
+                        pending_fifo.pop_front()
+                    };
+                    let Some((signature, mutated_path, command)) = info else {
+                        continue;
+                    };
+                    let text = result
+                        .content
+                        .iter()
+                        .filter_map(text_of)
+                        .collect::<Vec<_>>()
+                        .join(
+                            "
+",
+                        );
+                    let is_error = result.is_error == Some(true);
+                    let verification = command.as_deref().is_some_and(verification_command)
+                        && command
+                            .as_deref()
+                            .is_some_and(|cmd| !command_masks_exit(cmd));
+                    steps.push(TrajectoryStep {
+                        signature,
+                        result: result_fingerprint(&text),
+                        is_error,
+                        mutated_path,
+                        verification,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let signatures: Vec<&str> = steps.iter().map(|step| step.signature.as_str()).collect();
+    let recent_steps = steps.len().saturating_sub(10);
+    let recent = &steps[recent_steps..];
+    let mut repeated_result = false;
+    let mut repeated_call = false;
+    let mut signature_counts: std::collections::HashMap<(&str, &str), usize> =
+        std::collections::HashMap::new();
+    let mut call_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for step in recent {
+        let entry = signature_counts
+            .entry((step.signature.as_str(), step.result.as_str()))
+            .or_default();
+        *entry += 1;
+        repeated_result |= *entry >= 3;
+        let calls = call_counts.entry(step.signature.as_str()).or_default();
+        *calls += 1;
+        repeated_call |= *calls >= 5;
+    }
+    let alternating = signatures.len() >= 6
+        && signatures[signatures.len() - 6] == signatures[signatures.len() - 4]
+        && signatures[signatures.len() - 4] == signatures[signatures.len() - 2]
+        && signatures[signatures.len() - 5] == signatures[signatures.len() - 3]
+        && signatures[signatures.len() - 3] == signatures[signatures.len() - 1]
+        && signatures[signatures.len() - 6] != signatures[signatures.len() - 5];
+    let mut error_streak = 0u32;
+    for step in steps.iter().rev() {
+        let (severity, _) = classify_text(&step.result);
+        if step.is_error || severity >= HARD {
+            error_streak += 1;
+        } else {
+            break;
+        }
+    }
+    let mut path_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for step in recent {
+        if let Some(path) = step.mutated_path.as_deref() {
+            let count = path_counts.entry(path).or_default();
+            *count += 1;
+        }
+    }
+    let same_file_churn = path_counts.values().any(|count| *count >= 5);
+    let mut last_edit: Option<usize> = None;
+    let mut last_green: Option<usize> = None;
+    let mut last_failed: Option<usize> = None;
+    for (index, step) in steps.iter().enumerate() {
+        if step.mutated_path.is_some() {
+            last_edit = Some(index);
+        }
+        if step.verification {
+            match verification_outcome(&step.result, step.is_error) {
+                Some(true) => last_green = Some(index),
+                Some(false) => last_failed = Some(index),
+                None => {}
+            }
+        }
+    }
+    let edits_since_verification =
+        last_edit.is_some_and(|edit| last_green.is_none_or(|green| edit > green));
+    let verification_failed = last_failed.is_some_and(|failed| {
+        last_edit.is_some_and(|edit| failed > edit) && last_green.is_none_or(|green| failed > green)
+    });
+
+    TrajectorySignals {
+        loop_repeated_result: repeated_result,
+        loop_repeated_call: repeated_call,
+        loop_alternating: alternating,
+        loop_error_streak: error_streak >= 3,
+        same_file_churn,
+        edits_since_verification,
+        verification_failed,
+    }
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let entries = keys
+                .into_iter()
+                .map(|key| format!("{key}:{}", canonical_json(&map[key])))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{entries}}}")
+        }
+        Value::Array(values) => {
+            let entries = values
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{entries}]")
+        }
+        other => other.to_string(),
+    }
+}
+
+fn file_path_of(arguments: &Value) -> Option<String> {
+    [
+        "file_path",
+        "filePath",
+        "path",
+        "target_file",
+        "filename",
+        "notebook_path",
+    ]
+    .iter()
+    .find_map(|key| arguments.get(*key).and_then(Value::as_str))
+    .filter(|path| !path.is_empty())
+    .map(str::to_string)
+}
+
+fn result_fingerprint(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = normalized.chars().take(512).collect();
+    format!("{}:{truncated}", normalized.len())
+}
+
+fn command_masks_exit(command: &str) -> bool {
+    let trimmed = command.trim();
+    trimmed.ends_with('&')
+        || trimmed.contains('|')
+        || trimmed.contains(';')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+}
+
+fn verification_command(command: &str) -> bool {
+    shell_segments(command).any(|segment| {
+        let words = shell_words(segment).collect::<Vec<_>>();
+        let Some(program) = words.first().map(|word| program_name(word)) else {
+            return false;
+        };
+        let args = &words[1..];
+        match program {
+            "pytest" | "py.test" | "mypy" | "ruff" | "tsc" | "vitest" | "jest" | "tox" | "nox" => {
+                !args
+                    .iter()
+                    .any(|arg| *arg == "--help" || *arg == "--version")
+            }
+            "cargo" => args
+                .first()
+                .is_some_and(|arg| matches!(*arg, "test" | "check" | "build")),
+            "go" => args.first() == Some(&"test"),
+            "npm" | "pnpm" | "yarn" => {
+                args.first() == Some(&"test")
+                    || (args.first() == Some(&"run")
+                        && args.get(1).is_some_and(|arg| {
+                            matches!(*arg, "test" | "build" | "typecheck" | "lint")
+                        }))
+            }
+            "make" => args
+                .first()
+                .is_some_and(|arg| matches!(*arg, "test" | "check")),
+            "python" | "python3" => args
+                .windows(2)
+                .any(|pair| pair[0] == "-m" && pair[1] == "pytest"),
+            _ => false,
+        }
+    })
+}
+
+fn verification_outcome(text: &str, is_error: bool) -> Option<bool> {
+    let lower = text.to_lowercase();
+    if is_error || classify_text(text).0 >= HARD {
+        return Some(false);
+    }
+    let failed =
+        TEST_FAILURE_LITERAL.iter().any(|p| lower.contains(p)) || has_nonzero_failure_count(&lower);
+    if failed {
+        return Some(false);
+    }
+    let passed = TEST_PASS_PHRASES.iter().any(|p| lower.contains(p))
+        || lower.contains("tests passed")
+        || lower.contains("0 failed");
+    passed.then_some(true)
 }
 
 /// The tool part of an `mcp__<server>__<tool>` name, the form Claude Code uses
@@ -1549,6 +1883,13 @@ fn build_signal(
         tool_result_count: 0,
         assistant_turn_count: 0,
         compacted: false,
+        loop_repeated_result: false,
+        loop_repeated_call: false,
+        loop_alternating: false,
+        loop_error_streak: false,
+        same_file_churn: false,
+        edits_since_verification: false,
+        verification_failed: false,
     }
 }
 
@@ -3476,5 +3817,169 @@ mod tests {
                 .to_string()
                 .contains("empty tool name")
         );
+    }
+    fn call_message(id: &str, name: &str, arguments: Value) -> Message {
+        Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+            })],
+        )
+    }
+
+    fn result_message(id: &str, text: &str) -> Message {
+        Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult(ToolResult {
+                tool_call_id: id.to_string(),
+                content: vec![ContentBlock::Text {
+                    text: text.to_string(),
+                }],
+                is_error: None,
+            })],
+        )
+    }
+
+    #[test]
+    fn successful_repeated_call_and_result_is_a_loop_signal() {
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        for index in 0..3 {
+            let id = format!("call_{index}");
+            messages.push(call_message(
+                &id,
+                "Read",
+                json!({"file_path": "src/main.py"}),
+            ));
+            messages.push(result_message(&id, "same file contents"));
+        }
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(signals.loop_repeated_result);
+        assert!(signals.has_routing_signal());
+        let outcome = crate::algorithms::util::stage::pick_tier(
+            &signals,
+            crate::algorithms::util::stage::PickerMode::EfficientFirst,
+            0.5,
+        );
+        assert!(matches!(
+            outcome,
+            crate::algorithms::util::stage::PickOutcome::Resolved {
+                tier: crate::algorithms::util::stage::Tier::Capable,
+                source: crate::algorithms::util::stage::DecisionSource::Override,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn successful_calls_with_changing_results_do_not_trigger_the_loop_signal() {
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        for index in 0..3 {
+            let id = format!("call_{index}");
+            messages.push(call_message(
+                &id,
+                "Read",
+                json!({"file_path": "src/main.py"}),
+            ));
+            messages.push(result_message(&id, &format!("contents version {index}")));
+        }
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(!signals.loop_repeated_result);
+    }
+
+    #[test]
+    fn alternating_tool_calls_are_a_loop_signal() {
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        for index in 0..6 {
+            let id = format!("call_{index}");
+            let (name, args) = if index % 2 == 0 {
+                ("Read", json!({"file_path": "a.py"}))
+            } else {
+                ("Read", json!({"file_path": "b.py"}))
+            };
+            messages.push(call_message(&id, name, args));
+            messages.push(result_message(&id, "content"));
+        }
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(signals.loop_alternating);
+    }
+
+    #[test]
+    fn edits_after_green_verification_require_verification_again() {
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        messages.push(call_message(
+            "edit_1",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        messages.push(result_message("edit_1", "edit applied"));
+        messages.push(call_message(
+            "test_1",
+            "Bash",
+            json!({"command": "cargo test"}),
+        ));
+        messages.push(result_message(
+            "test_1",
+            "test result: ok. 3 passed; 0 failed",
+        ));
+        let verified = ToolSignals::from_request(&with_messages(messages.clone()), None);
+        assert!(!verified.edits_since_verification);
+        assert!(!verified.verification_failed);
+
+        messages.push(call_message(
+            "edit_2",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "b", "new_string": "c"}),
+        ));
+        messages.push(result_message("edit_2", "edit applied"));
+        let edited = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(edited.edits_since_verification);
+        assert!(!edited.verification_failed);
+    }
+
+    #[test]
+    fn failed_verification_after_an_edit_is_a_verification_failure() {
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        messages.push(call_message(
+            "edit_1",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        messages.push(result_message("edit_1", "edit applied"));
+        messages.push(call_message(
+            "test_1",
+            "Bash",
+            json!({"command": "cargo test"}),
+        ));
+        messages.push(result_message(
+            "test_1",
+            "test result: FAILED. 1 failed; 2 passed",
+        ));
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(signals.edits_since_verification);
+        assert!(signals.verification_failed);
+    }
+
+    #[test]
+    fn masked_verification_command_does_not_count_as_green() {
+        let mut messages = vec![Message::text(Role::User, "fix the build")];
+        messages.push(call_message(
+            "edit_1",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        messages.push(result_message("edit_1", "edit applied"));
+        messages.push(call_message(
+            "test_1",
+            "Bash",
+            json!({"command": "cargo test | tail -20"}),
+        ));
+        messages.push(result_message(
+            "test_1",
+            "test result: ok. 3 passed; 0 failed",
+        ));
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(signals.edits_since_verification);
     }
 }
