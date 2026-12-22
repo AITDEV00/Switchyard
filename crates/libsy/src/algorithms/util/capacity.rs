@@ -55,9 +55,8 @@ struct TierCapacity {
 
 impl TierCapacity {
     fn metrics_are_well_formed(&self) -> bool {
-        let finite_nonnegative = |value: Option<f64>| {
-            value.is_none_or(|value| value.is_finite() && value >= 0.0)
-        };
+        let finite_nonnegative =
+            |value: Option<f64>| value.is_none_or(|value| value.is_finite() && value >= 0.0);
         if !finite_nonnegative(self.latency_ms_p50)
             || !finite_nonnegative(self.latency_ms_p90)
             || !finite_nonnegative(self.ttft_ms_p50)
@@ -318,5 +317,4 @@ mod tests {
         );
         assert_eq!(allows_escalation(&valid, "capable"), Some(true));
     }
-
 }
