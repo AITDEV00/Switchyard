@@ -165,7 +165,13 @@ async fn report_answer(
         LlmResponse::Stream(stream) => stream,
     };
     algorithm
-        .observe_answer(&session, AnswerSummary { final_reply: false })
+        .observe_answer(
+            &session,
+            AnswerSummary {
+                final_reply: false,
+                ..AnswerSummary::default()
+            },
+        )
         .await;
     let report = (algorithm, session, Some(ResponseAccumulator::new()));
     response.llm_response = LlmResponse::Stream(Box::pin(stream::unfold(
@@ -182,7 +188,13 @@ async fn report_answer(
             if failed {
                 accumulator = None;
                 algorithm
-                    .observe_answer(&session, AnswerSummary { final_reply: false })
+                    .observe_answer(
+                        &session,
+                        AnswerSummary {
+                            final_reply: false,
+                            ..AnswerSummary::default()
+                        },
+                    )
                     .await;
             }
             let mut stopped = false;

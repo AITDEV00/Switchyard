@@ -11,7 +11,6 @@ use crate::algorithms::util::tool_signals::ToolSignals;
 
 pub const MAX_LEDGER_ENTRIES: usize = 4096;
 pub const LEDGER_TTL: Duration = Duration::from_secs(30 * 60);
-pub const MIN_RECOVERY_STREAK: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutcomeClass {
@@ -48,6 +47,7 @@ struct SessionLedger {
     regression_streak: u32,
     last_outcome: Option<OutcomeClass>,
     continuity_known: bool,
+    switches: u32,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -59,11 +59,13 @@ pub struct LedgerSnapshot {
     pub regression_streak: u32,
     pub continuity_known: bool,
     pub last_outcome: Option<OutcomeClass>,
+    pub agent_switches: u32,
+    pub session_switches: u32,
 }
 
 impl LedgerSnapshot {
-    pub fn recovery_ready(&self) -> bool {
-        self.recovery_streak >= MIN_RECOVERY_STREAK
+    pub fn recovery_ready_with(&self, min_recovery_streak: u32) -> bool {
+        self.recovery_streak >= min_recovery_streak
             && self.regression_streak == 0
             && self.continuity_known
     }
@@ -72,6 +74,7 @@ impl LedgerSnapshot {
 #[derive(Debug)]
 pub struct SessionLedgerStore {
     entries: Mutex<BTreeMap<String, SessionLedger>>,
+    session_switches: Mutex<BTreeMap<String, u32>>,
     max_entries: usize,
     ttl: Duration,
 }
@@ -86,6 +89,7 @@ impl SessionLedgerStore {
     pub fn new(max_entries: usize, ttl: Duration) -> Self {
         Self {
             entries: Mutex::new(BTreeMap::new()),
+            session_switches: Mutex::new(BTreeMap::new()),
             max_entries: max_entries.max(1),
             ttl,
         }
@@ -104,6 +108,7 @@ impl SessionLedgerStore {
                 ..LedgerSnapshot::default()
             };
         };
+        let session_key = session_scoped_key(request);
         let now = Instant::now();
         let mut entries = self.entries.lock();
         entries.retain(|_, ledger| {
@@ -125,11 +130,23 @@ impl SessionLedgerStore {
         if ledger.tier.as_deref() != Some(tier) {
             let previous_tier = ledger.tier.replace(tier.to_string());
             if previous_tier.is_some() {
+                ledger.switches = ledger.switches.saturating_add(1);
                 ledger.rounds_in_tier = 0;
                 ledger.progress_streak = 0;
                 ledger.recovery_streak = 0;
                 ledger.regression_streak = 0;
                 ledger.last_outcome = None;
+                if let Some(session_key) = &session_key {
+                    let mut switches = self.session_switches.lock();
+                    if switches.len() >= self.max_entries
+                        && !switches.contains_key(session_key)
+                        && let Some(oldest) = switches.keys().next().cloned()
+                    {
+                        switches.remove(&oldest);
+                    }
+                    let count = switches.entry(session_key.clone()).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
             }
         }
         ledger.rounds_in_tier = ledger.rounds_in_tier.saturating_add(1);
@@ -161,6 +178,11 @@ impl SessionLedgerStore {
             regression_streak: ledger.regression_streak,
             continuity_known: ledger.continuity_known,
             last_outcome: ledger.last_outcome,
+            agent_switches: ledger.switches,
+            session_switches: session_key
+                .as_ref()
+                .and_then(|key| self.session_switches.lock().get(key).copied())
+                .unwrap_or(0),
         }
     }
 
@@ -178,6 +200,9 @@ impl SessionLedgerStore {
                 ..LedgerSnapshot::default()
             };
         };
+        let session_switches = session_scoped_key(request)
+            .and_then(|session_key| self.session_switches.lock().get(&session_key).copied())
+            .unwrap_or(0);
         LedgerSnapshot {
             tier: ledger.tier.clone(),
             rounds_in_tier: ledger.rounds_in_tier,
@@ -186,6 +211,8 @@ impl SessionLedgerStore {
             regression_streak: ledger.regression_streak,
             continuity_known: ledger.continuity_known,
             last_outcome: ledger.last_outcome,
+            agent_switches: ledger.switches,
+            session_switches,
         }
     }
 
@@ -246,6 +273,18 @@ pub fn classify_tool_signals(signals: Option<&ToolSignals>) -> OutcomeObservatio
     }
 }
 
+fn session_scoped_key(request: &Request) -> Option<String> {
+    let metadata = request.metadata.as_ref()?;
+    let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
+    let caller_scope = metadata
+        .http_headers
+        .as_ref()
+        .and_then(|headers| headers.get("x-switchyard-caller-scope"))
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    Some(format!("{caller_scope}\u{1f}{session}"))
+}
+
 fn scoped_key(request: &Request) -> Option<String> {
     let metadata = request.metadata.as_ref()?;
     let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
@@ -293,14 +332,14 @@ mod tests {
         let store = SessionLedgerStore::default();
         let req = request("s1", "caller-a");
         let first = store.record(&req, "fast", observation(OutcomeClass::Progress));
-        assert!(!first.recovery_ready(), "cold start is not recovery");
+        assert!(!first.recovery_ready_with(2), "cold start is not recovery");
         let second = store.record(&req, "fast", observation(OutcomeClass::Progress));
-        assert!(second.recovery_ready());
+        assert!(second.recovery_ready_with(2));
         let noisy = store.record(&req, "fast", observation(OutcomeClass::Unattributable));
         assert_eq!(noisy.recovery_streak, 2);
         let failed = store.record(&req, "fast", observation(OutcomeClass::Regression));
         assert_eq!(failed.recovery_streak, 0);
-        assert!(!failed.recovery_ready());
+        assert!(!failed.recovery_ready_with(2));
     }
 
     #[test]
@@ -316,8 +355,8 @@ mod tests {
             "fast",
             observation(OutcomeClass::Progress),
         );
-        assert!(!a.recovery_ready());
-        assert!(!b.recovery_ready());
+        assert!(!a.recovery_ready_with(2));
+        assert!(!b.recovery_ready_with(2));
         assert_eq!(store.len(), 2);
     }
 
@@ -330,7 +369,7 @@ mod tests {
         let switched = store.record(&req, "balanced", observation(OutcomeClass::Progress));
         assert_eq!(switched.rounds_in_tier, 1);
         assert_eq!(switched.recovery_streak, 1);
-        assert!(!switched.recovery_ready());
+        assert!(!switched.recovery_ready_with(2));
     }
 
     #[test]

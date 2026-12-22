@@ -1461,6 +1461,7 @@ struct TrajectoryStep {
     mutated: bool,
     mutated_path: Option<String>,
     verification: bool,
+    verification_key: Option<String>,
     verification_outcome: Option<bool>,
 }
 
@@ -1552,6 +1553,9 @@ fn extract_trajectory_signals(
                     let verification = info.command.as_deref().is_some_and(|command| {
                         verification_command(command) && verification_command_is_trusted(command)
                     });
+                    let verification_key = verification
+                        .then(|| info.command.as_deref().map(verification_command_key))
+                        .flatten();
                     let verification_outcome = verification
                         .then(|| verification_outcome(&text, is_error))
                         .flatten();
@@ -1563,6 +1567,7 @@ fn extract_trajectory_signals(
                         mutated: info.mutated,
                         mutated_path: info.mutated_path,
                         verification,
+                        verification_key,
                         verification_outcome,
                     });
                 }
@@ -1573,7 +1578,8 @@ fn extract_trajectory_signals(
 
     let mut last_mutation: Option<usize> = None;
     let mut last_green: Option<usize> = None;
-    let mut last_failed: Option<usize> = None;
+    let mut per_command: std::collections::BTreeMap<&str, (Option<usize>, Option<usize>)> =
+        std::collections::BTreeMap::new();
     for (index, step) in steps.iter().enumerate() {
         if step.mutated {
             last_mutation = Some(index);
@@ -1581,15 +1587,30 @@ fn extract_trajectory_signals(
         if step.verification {
             match step.verification_outcome {
                 Some(true) => last_green = Some(index),
-                Some(false) => last_failed = Some(index),
+                Some(false) => {}
                 None => {}
+            }
+            if let Some(key) = step.verification_key.as_deref() {
+                let entry = per_command.entry(key).or_insert((None, None));
+                match step.verification_outcome {
+                    Some(true) => entry.0 = Some(index),
+                    Some(false) => entry.1 = Some(index),
+                    None => {}
+                }
             }
         }
     }
-    let edits_since_verification =
-        last_mutation.is_some_and(|edit| last_green.is_none_or(|green| edit > green));
-    let verification_failed =
-        last_failed.is_some_and(|failed| last_green.is_none_or(|green| failed > green));
+    let all_commands_green_after_edit = !per_command.is_empty()
+        && per_command.values().all(|(green, _)| {
+            green.is_some_and(|green| last_mutation.is_none_or(|edit| green > edit))
+        });
+    let edits_since_verification = last_mutation.is_some_and(|_| !all_commands_green_after_edit);
+    let verification_failed = per_command.values().any(|(green, failed)| {
+        failed.is_some_and(|failed| {
+            last_mutation.is_none_or(|edit| failed > edit)
+                && green.is_none_or(|green| failed > green)
+        })
+    });
 
     let loop_anchor = last_mutation
         .map_or(0, |edit| edit + 1)
@@ -1790,6 +1811,10 @@ fn split_unquoted_double_ampersand(command: &str) -> Vec<&str> {
         .into_iter()
         .filter(|segment| !segment.is_empty())
         .collect()
+}
+
+fn verification_command_key(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn verification_program<'a>(words: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
@@ -4316,5 +4341,36 @@ mod tests {
             let signals = ToolSignals::from_request(&with_messages(messages), None);
             assert!(signals.edits_since_verification, "{command}");
         }
+    }
+    #[test]
+    fn a_green_lint_does_not_mask_a_failed_test_command() {
+        let mut messages = vec![Message::text(Role::User, "fix and verify")];
+        messages.push(call_message(
+            "edit_1",
+            "Edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        ));
+        messages.push(result_message("edit_1", "edit applied"));
+        messages.push(call_message(
+            "test_1",
+            "Bash",
+            json!({"command": "cargo test"}),
+        ));
+        messages.push(result_message(
+            "test_1",
+            "test result: FAILED. 1 failed; 2 passed",
+        ));
+        messages.push(call_message(
+            "lint_1",
+            "Bash",
+            json!({"command": "cargo clippy"}),
+        ));
+        messages.push(result_message("lint_1", "Finished dev profile"));
+        let signals = ToolSignals::from_request(&with_messages(messages), None);
+        assert!(
+            signals.verification_failed,
+            "failed test remains failed after a different command passes"
+        );
+        assert!(signals.edits_since_verification);
     }
 }

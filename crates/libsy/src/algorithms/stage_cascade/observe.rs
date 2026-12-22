@@ -21,6 +21,7 @@ const CAPACITY_HEADER: &str = "x-switchyard-tier-capacity";
 
 #[derive(Clone, Debug)]
 pub struct DecisionObservation<'a> {
+    pub decision_id: &'a str,
     pub plan_fingerprint: &'a str,
     pub source: &'a str,
     pub selected_tier: &'a str,
@@ -33,6 +34,12 @@ pub struct DecisionObservation<'a> {
     pub outcome: OutcomeClass,
     pub rounds_in_tier: u32,
     pub recovery_ready: bool,
+    pub policy_mode: &'a str,
+    pub policy_fingerprint: &'a str,
+    pub agent_switches: u32,
+    pub session_switches: u32,
+    pub proposed_tier: Option<&'a str>,
+    pub action: &'a str,
 }
 
 #[derive(Debug)]
@@ -95,10 +102,7 @@ impl ObservationEmitter {
         request: &Request,
         observation: &DecisionObservation<'_>,
     ) -> String {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
+        let now_ms = system_time_ms();
         let metadata = request.metadata.as_ref();
         let ref_or_null = |field: &str, value: Option<&str>| {
             value
@@ -117,9 +121,10 @@ impl ObservationEmitter {
             "schema_version": EVENT_SCHEMA_VERSION,
             "event": "routing_decision",
             "timestamp_ms": now_ms,
-            "decision_id": uuid::Uuid::now_v7().to_string(),
+            "decision_id": observation.decision_id,
             "route_plan_fingerprint": observation.plan_fingerprint,
-            "policy_mode": "enforce",
+            "policy_mode": observation.policy_mode,
+            "policy_fingerprint": observation.policy_fingerprint,
             "source": observation.source,
             "selected_tier": observation.selected_tier,
             "selected_rank": observation.selected_rank,
@@ -131,6 +136,10 @@ impl ObservationEmitter {
             "outcome_class": format!("{:?}", observation.outcome),
             "rounds_in_tier": observation.rounds_in_tier,
             "recovery_ready": observation.recovery_ready,
+            "agent_switches": observation.agent_switches,
+            "session_switches": observation.session_switches,
+            "proposed_tier": observation.proposed_tier,
+            "action": observation.action,
             "capacity_header_present": capacity_header_present,
             "judge_called": observation.source == "llm_classifier",
             "refs": {
@@ -145,6 +154,79 @@ impl ObservationEmitter {
             }
         });
         event.to_string()
+    }
+
+    pub fn decision_context(
+        &self,
+        request: &Request,
+        observation: &DecisionObservation<'_>,
+    ) -> String {
+        let event: serde_json::Value =
+            serde_json::from_str(&self.encode_decision(request, observation)).unwrap_or_default();
+        serde_json::json!({
+            "decision_id": event["decision_id"],
+            "selected_tier": event["selected_tier"],
+            "selected_rank": event["selected_rank"],
+            "category": event["category"],
+            "provider_model": event["provider_model"],
+            "source": event["source"],
+            "route_plan_fingerprint": event["route_plan_fingerprint"],
+            "policy_mode": event["policy_mode"],
+            "policy_fingerprint": event["policy_fingerprint"],
+            "refs": event["refs"],
+            "timestamp_ms": event["timestamp_ms"],
+        })
+        .to_string()
+    }
+
+    pub fn emit_turn_completion(
+        &self,
+        context_json: &str,
+        final_reply: bool,
+        outcome: OutcomeClass,
+        unverified_completion: bool,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    ) -> bool {
+        let Some(sender) = &self.sender else {
+            return false;
+        };
+        let Ok(context) = serde_json::from_str::<serde_json::Value>(context_json) else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let event = serde_json::json!({
+            "schema_version": EVENT_SCHEMA_VERSION,
+            "event": "turn_completion",
+            "timestamp_ms": system_time_ms(),
+            "decision_id": context["decision_id"],
+            "selected_tier": context["selected_tier"],
+            "selected_rank": context["selected_rank"],
+            "category": context["category"],
+            "provider_model": context["provider_model"],
+            "source": context["source"],
+            "route_plan_fingerprint": context["route_plan_fingerprint"],
+            "policy_mode": context["policy_mode"],
+            "policy_fingerprint": context["policy_fingerprint"],
+            "refs": context["refs"],
+            "decision_timestamp_ms": context["timestamp_ms"],
+            "final_reply": final_reply,
+            "outcome_class": format!("{outcome:?}"),
+            "unverified_completion": unverified_completion,
+            "verification_known": !unverified_completion,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        });
+        let line = event.to_string();
+        if line.len() > 16 * 1024 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if sender.try_send(line).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     pub fn emit_decision(&self, request: &Request, observation: &DecisionObservation<'_>) -> bool {
@@ -181,6 +263,13 @@ impl ObservationEmitter {
     }
 }
 
+fn system_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,6 +286,7 @@ mod tests {
 
     fn observation<'a>() -> DecisionObservation<'a> {
         DecisionObservation {
+            decision_id: "decision-test",
             plan_fingerprint: "plan-1",
             source: "no_signal",
             selected_tier: "fast",
@@ -209,6 +299,12 @@ mod tests {
             outcome: OutcomeClass::Unattributable,
             rounds_in_tier: 1,
             recovery_ready: false,
+            policy_mode: "enforce",
+            policy_fingerprint: "policy-1",
+            agent_switches: 0,
+            session_switches: 0,
+            proposed_tier: Some("fast"),
+            action: "served",
         }
     }
 
@@ -247,6 +343,41 @@ mod tests {
         assert!(emitter.emit_decision(&request, &observation()));
         assert!(!emitter.emit_decision(&request, &observation()));
         assert_eq!(emitter.dropped(), 1);
+    }
+
+    #[test]
+    fn turn_completion_joins_decision_id_and_keeps_refs() {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let emitter = ObservationEmitter {
+            key: b"test-key".to_vec(),
+            key_version: "v1".into(),
+            sender: Some(sender),
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        let request = Request {
+            metadata: Some(Metadata {
+                session_id: Some("session-secret".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let observation = observation();
+        let context = emitter.decision_context(&request, &observation);
+        assert!(emitter.emit_turn_completion(
+            &context,
+            true,
+            OutcomeClass::Progress,
+            false,
+            Some(10),
+            Some(5)
+        ));
+        let line = receiver.try_recv().expect("completion event");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(value["event"], "turn_completion");
+        assert_eq!(value["decision_id"], observation.decision_id);
+        assert_eq!(value["final_reply"], true);
+        assert_eq!(value["input_tokens"], 10);
+        assert!(!line.contains("session-secret"));
     }
 
     #[test]

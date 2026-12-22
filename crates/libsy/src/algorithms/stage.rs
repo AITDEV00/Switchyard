@@ -192,6 +192,8 @@ pub struct StageRouterConfig {
     /// Optional generic N-tier cascade plan. When set, `StageCascade` builds the
     /// route-plan engine instead of the legacy three-tier composition.
     pub route_plan: Option<crate::algorithms::stage_cascade::plan::StageCascadePlan>,
+    /// Versioned stage cascade policy. Ignored by non-cascade routes.
+    pub policy: crate::algorithms::stage_cascade::plan::StageCascadePolicyConfig,
 }
 
 impl StageRouterConfig {
@@ -213,6 +215,7 @@ impl StageRouterConfig {
             llm_fallback: None,
             tier_capabilities: crate::TierCapabilities::default(),
             route_plan: None,
+            policy: crate::algorithms::stage_cascade::plan::StageCascadePolicyConfig::default(),
         }
     }
 }

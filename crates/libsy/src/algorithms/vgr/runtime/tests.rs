@@ -1274,7 +1274,13 @@ async fn client_recovery_messages_keep_the_turn_latch() -> Result<()> {
         ),
     ] {
         route
-            .observe_answer("session-1", AnswerSummary { final_reply })
+            .observe_answer(
+                "session-1",
+                AnswerSummary {
+                    final_reply,
+                    ..AnswerSummary::default()
+                },
+            )
             .await;
         let recovery = session(vec![
             Message::text(Role::User, "fix the build"),

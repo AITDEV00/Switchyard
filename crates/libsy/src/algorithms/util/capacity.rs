@@ -19,6 +19,7 @@ pub(crate) struct CapacityPolicy {
     pub min_escalation_headroom: f64,
     pub max_snapshot_age_ms: u64,
     pub max_snapshot_bytes: usize,
+    pub max_escalation_failure_rate: f64,
 }
 
 impl Default for CapacityPolicy {
@@ -28,6 +29,7 @@ impl Default for CapacityPolicy {
             min_escalation_headroom: 0.10,
             max_snapshot_age_ms: 60_000,
             max_snapshot_bytes: 16 * 1024,
+            max_escalation_failure_rate: 0.25,
         }
     }
 }
@@ -73,6 +75,13 @@ impl TierCapacity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CapacityDecision {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
 #[derive(Clone, Debug)]
 enum SnapshotState {
     Missing,
@@ -81,48 +90,56 @@ enum SnapshotState {
 }
 
 impl CapacitySnapshot {
-    fn allows_escalation(&self, tier: &str, policy: CapacityPolicy) -> bool {
+    fn decision(&self, tier: &str, policy: CapacityPolicy) -> CapacityDecision {
         if self
             .schema_version
             .is_some_and(|version| version > MAX_SNAPSHOT_SCHEMA_VERSION)
         {
-            return false;
+            return CapacityDecision::Denied;
         }
         let Some(entry) = self.tiers.get(tier) else {
-            return false;
+            return CapacityDecision::Denied;
         };
         if entry.healthy != Some(true) || !entry.metrics_are_well_formed() {
-            return false;
+            return CapacityDecision::Denied;
+        }
+        if entry
+            .failure_rate
+            .is_some_and(|rate| rate > policy.max_escalation_failure_rate)
+        {
+            return CapacityDecision::Denied;
         }
         if let Some(updated_at_ms) = entry.updated_at_ms {
             let now = now_ms();
             if updated_at_ms > now.saturating_add(MAX_FUTURE_SKEW_MS)
                 || now.saturating_sub(updated_at_ms) > policy.max_snapshot_age_ms
             {
-                return false;
+                return CapacityDecision::Denied;
             }
         }
-        let Some(rho) = entry
+        let rho = entry
             .rho
-            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
-        else {
-            return false;
-        };
-        let Some(headroom) = entry
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
+        let headroom = entry
             .headroom
-            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
-        else {
-            return false;
-        };
-        if let (Some(in_flight), Some(capacity)) = (entry.in_flight, entry.capacity)
-            && capacity > 0
-        {
-            let derived = in_flight as f64 / capacity as f64;
-            if !derived.is_finite() || (derived - rho).abs() > 0.05 {
-                return false;
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
+        if let (Some(rho), Some(headroom)) = (rho, headroom) {
+            if let (Some(in_flight), Some(capacity)) = (entry.in_flight, entry.capacity)
+                && capacity > 0
+            {
+                let derived = in_flight as f64 / capacity as f64;
+                if !derived.is_finite() || (derived - rho).abs() > 0.05 {
+                    return CapacityDecision::Denied;
+                }
             }
+            return if rho <= policy.max_escalation_rho && headroom >= policy.min_escalation_headroom
+            {
+                CapacityDecision::Allowed
+            } else {
+                CapacityDecision::Denied
+            };
         }
-        rho <= policy.max_escalation_rho && headroom >= policy.min_escalation_headroom
+        CapacityDecision::Unknown
     }
 }
 
@@ -149,12 +166,24 @@ fn read_snapshot(request: &Request, policy: CapacityPolicy) -> SnapshotState {
     }
 }
 
+pub(crate) fn escalation_decision(request: &Request, tier: &str) -> CapacityDecision {
+    let policy = CapacityPolicy::default();
+    match read_snapshot(request, policy) {
+        SnapshotState::Missing => CapacityDecision::Unknown,
+        SnapshotState::Invalid => CapacityDecision::Denied,
+        SnapshotState::Present(snapshot) => snapshot.decision(tier, policy),
+    }
+}
+
 pub(crate) fn allows_escalation(request: &Request, tier: &str) -> Option<bool> {
     let policy = CapacityPolicy::default();
     match read_snapshot(request, policy) {
         SnapshotState::Missing => None,
         SnapshotState::Invalid => Some(false),
-        SnapshotState::Present(snapshot) => Some(snapshot.allows_escalation(tier, policy)),
+        SnapshotState::Present(snapshot) => Some(matches!(
+            snapshot.decision(tier, policy),
+            CapacityDecision::Allowed | CapacityDecision::Unknown
+        )),
     }
 }
 
@@ -162,17 +191,7 @@ pub(crate) fn clamp_category(request: &Request, driver: &Driver, chosen: Categor
     if chosen == Category::Efficient {
         return chosen;
     }
-    let policy = CapacityPolicy::default();
-    let snapshot = match read_snapshot(request, policy) {
-        SnapshotState::Missing => return chosen,
-        SnapshotState::Invalid => None,
-        SnapshotState::Present(snapshot) => Some(snapshot),
-    };
-    let allowed = |tier: &str| {
-        snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.allows_escalation(tier, policy))
-    };
+    let allowed = |tier: &str| escalation_decision(request, tier) != CapacityDecision::Denied;
     if allowed(chosen.as_str()) {
         return chosen;
     }
@@ -316,5 +335,20 @@ mod tests {
             r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"latency_ms_p50":100,"latency_ms_p90":900,"ttft_ms_p50":50,"failure_rate":0.05}}}"#,
         );
         assert_eq!(allows_escalation(&valid, "capable"), Some(true));
+    }
+    #[test]
+    fn high_failure_rate_denies_and_missing_load_is_unknown_not_denied() {
+        let high_failure = request_with_snapshot(
+            r#"{"tiers":{"capable":{"healthy":true,"rho":0.1,"headroom":0.9,"failure_rate":0.3}}}"#,
+        );
+        assert_eq!(
+            escalation_decision(&high_failure, "capable"),
+            CapacityDecision::Denied
+        );
+        let unknown_load = request_with_snapshot(r#"{"tiers":{"capable":{"healthy":true}}}"#);
+        assert_eq!(
+            escalation_decision(&unknown_load, "capable"),
+            CapacityDecision::Unknown
+        );
     }
 }

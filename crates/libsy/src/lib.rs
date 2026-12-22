@@ -32,7 +32,9 @@ pub use algorithms::rand::{Random, RandomClassifier};
 pub use algorithms::stage::{LlmFallback, StageRouter, StageRouterConfig};
 pub use algorithms::stage_cascade::StageCascade;
 pub use algorithms::stage_cascade::eligibility::TierCapabilities;
-pub use algorithms::stage_cascade::plan::{StageCascadePlan, StageTierPlan};
+pub use algorithms::stage_cascade::plan::{
+    StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageTierPlan,
+};
 pub use algorithms::stage_review::{StageReview, StageReviewConfig};
 pub use algorithms::subagent::{SubagentRouter, SubagentRouterConfig};
 pub use algorithms::util::affinity::{AffinityRouter, ClassifyTrigger};

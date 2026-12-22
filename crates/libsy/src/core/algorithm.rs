@@ -442,10 +442,14 @@ impl RoutingOutcome {
 }
 
 /// What the host saw of the answer it served for a routed request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AnswerSummary {
     /// The answer ended its turn with visible text and requested no tool call.
     pub final_reply: bool,
+    /// Input tokens reported by the provider, when available.
+    pub input_tokens: Option<u64>,
+    /// Output tokens reported by the provider, when available.
+    pub output_tokens: Option<u64>,
 }
 
 impl AnswerSummary {
@@ -463,7 +467,11 @@ impl AnswerSummary {
                     |block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()),
                 )
         });
-        Self { final_reply }
+        Self {
+            final_reply,
+            input_tokens: response.usage.input_tokens,
+            output_tokens: response.usage.output_tokens,
+        }
     }
 }
 

@@ -133,6 +133,8 @@ impl CapabilityClassifierRouteConfig {
                     apply_cutoff_to: judge.apply_cutoff_to.unwrap_or(defaults.apply_cutoff_to),
                     tiers: None,
                     judge_deadline_ms: self.judge_deadline_ms,
+                    min_selected_probability: judge.min_selected_probability.unwrap_or(0.0),
+                    min_margin: judge.min_margin.unwrap_or(0.0),
                 })
             }
         };
@@ -280,6 +282,10 @@ pub struct DecisionJudgeRouteConfig {
     pub choices: Option<Vec<DecisionChoice>>,
     /// Choice ID whose probability is compared with the cutoff. Defaults to `capable`.
     pub apply_cutoff_to: Option<String>,
+    /// Minimum selected-choice probability accepted from the judge.
+    pub min_selected_probability: Option<f64>,
+    /// Minimum lead over the runner-up choice accepted from the judge.
+    pub min_margin: Option<f64>,
 }
 
 /// Settings for an `llm_classifier` route. Which fields are required depends on
@@ -407,6 +413,24 @@ pub struct StageCascadeTierConfig {
     /// when omitted.
     #[serde(default)]
     pub supports_images: Option<bool>,
+    /// Whether the tier accepts audio input.
+    #[serde(default)]
+    pub supports_audio: Option<bool>,
+    /// Whether the tier accepts video input.
+    #[serde(default)]
+    pub supports_video: Option<bool>,
+    /// Whether the tier accepts file attachments.
+    #[serde(default)]
+    pub supports_files: Option<bool>,
+    /// Whether the tier accepts tool declarations and tool use.
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    /// Declared context window limit in tokens.
+    #[serde(default)]
+    pub context_limit_tokens: Option<u64>,
+    /// Soft capability proficiency declarations in `0..=1`.
+    #[serde(default)]
+    pub soft_capabilities: BTreeMap<String, f64>,
     /// The tier may only be selected by a judge or an allowed hard requirement.
     #[serde(default)]
     pub judge_only: bool,
@@ -504,6 +528,8 @@ pub enum AlgorithmSpec {
         #[serde(default)]
         picker: Option<PickerMode>,
         classifier: StageClassifierConfig,
+        #[serde(default)]
+        policy: Option<libsy::StageCascadePolicyConfig>,
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
     },
@@ -2459,6 +2485,7 @@ fn build_algorithm(
             settings,
             picker,
             classifier,
+            policy,
             subagents,
         } => {
             if tiers.is_empty() {
@@ -2495,6 +2522,12 @@ fn build_algorithm(
                     rank,
                     description: description.clone(),
                     supports_images: tier.supports_images,
+                    supports_audio: tier.supports_audio,
+                    supports_video: tier.supports_video,
+                    supports_files: tier.supports_files,
+                    supports_tools: tier.supports_tools,
+                    context_limit_tokens: tier.context_limit_tokens,
+                    soft_capabilities: tier.soft_capabilities.clone(),
                     judge_only: tier.judge_only,
                     allow_hard_forced_judge_only: tier.allow_hard_forced_judge_only,
                 });
@@ -2512,6 +2545,9 @@ fn build_algorithm(
             let mode = picker.unwrap_or(PickerMode::EfficientFirst);
             let mut config = settings.stage_config(settings, mode, threshold);
             config.route_plan = Some(plan);
+            if let Some(policy) = policy {
+                config.policy = policy.clone();
+            }
             config.llm_fallback =
                 Some(classifier.cascade_fallback_for_tiers(route_name, &tier_choices, targets)?);
             let algorithm = StageCascade::new(config).map_err(|error| {

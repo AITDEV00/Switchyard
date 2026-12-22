@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
 
 use switchyard_protocol::{Category, Request};
 
@@ -10,6 +12,148 @@ use crate::{LibsyError, Result};
 
 pub const MAX_TIERS: usize = 16;
 pub const TIER_ID_MAX_CHARS: usize = 64;
+pub const MAX_SOFT_CAPABILITIES: usize = 32;
+pub const POLICY_CONFIG_VERSION: u32 = 1;
+pub const MAX_CANDIDATES: usize = 16;
+
+/// Whether a policy decision is served, recorded only, or disabled.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageCascadePolicyMode {
+    /// Apply decisions normally.
+    #[default]
+    Enforce,
+    /// Serve the current/default tier and record the alternate decision.
+    Shadow,
+    /// Serve the current/default tier and record evidence only.
+    Observe,
+}
+
+impl StageCascadePolicyMode {
+    /// Stable policy mode label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enforce => "enforce",
+            Self::Shadow => "shadow",
+            Self::Observe => "observe",
+        }
+    }
+}
+
+/// Versioned typed policy for the stage cascade governor.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StageCascadePolicyConfig {
+    /// Policy schema version.
+    pub version: u32,
+    /// Consecutive recovery observations required before de-escalating.
+    pub min_recovery_streak: u32,
+    /// Maximum tier switches retained per agent ledger.
+    pub max_switches_per_agent: u32,
+    /// Maximum tier switches retained per session across agents.
+    pub max_switches_per_session: u32,
+    /// Maximum candidate tiers sent to the judge or recorded.
+    pub max_candidates: usize,
+    /// Conservative escalation admission budget per minute when capacity is unknown.
+    pub max_escalations_per_minute: u32,
+    /// Observe, shadow, or enforce policy decisions.
+    pub mode: StageCascadePolicyMode,
+}
+
+impl Default for StageCascadePolicyConfig {
+    fn default() -> Self {
+        Self {
+            version: POLICY_CONFIG_VERSION,
+            min_recovery_streak: 2,
+            max_switches_per_agent: 4,
+            max_switches_per_session: 8,
+            max_candidates: 8,
+            max_escalations_per_minute: 16,
+            mode: StageCascadePolicyMode::Enforce,
+        }
+    }
+}
+
+impl StageCascadePolicyConfig {
+    /// Validates policy version, thresholds, and switch budgets.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != POLICY_CONFIG_VERSION {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade policy version must be {POLICY_CONFIG_VERSION}, got {}",
+                    self.version
+                ),
+            });
+        }
+        if self.min_recovery_streak == 0 || self.min_recovery_streak > 10 {
+            return Err(LibsyError::AlgorithmError {
+                message: "stage cascade min_recovery_streak must be between 1 and 10".into(),
+            });
+        }
+        if self.max_switches_per_agent == 0 || self.max_switches_per_session == 0 {
+            return Err(LibsyError::AlgorithmError {
+                message: "stage cascade switch budgets must be greater than zero".into(),
+            });
+        }
+        if self.max_switches_per_agent > self.max_switches_per_session {
+            return Err(LibsyError::AlgorithmError {
+                message: "stage cascade per-agent switch budget cannot exceed the session budget"
+                    .into(),
+            });
+        }
+        if !(2..=MAX_CANDIDATES).contains(&self.max_candidates) {
+            return Err(LibsyError::AlgorithmError {
+                message: format!(
+                    "stage cascade max_candidates must be between 2 and {MAX_CANDIDATES}"
+                ),
+            });
+        }
+        if self.max_escalations_per_minute == 0 || self.max_escalations_per_minute > 10_000 {
+            return Err(LibsyError::AlgorithmError {
+                message: "stage cascade max_escalations_per_minute must be between 1 and 10000"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Stable representation included in decision and cache context.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "v{}:r{}:a{}:s{}:c{}:e{}:{:?}",
+            self.version,
+            self.min_recovery_streak,
+            self.max_switches_per_agent,
+            self.max_switches_per_session,
+            self.max_candidates,
+            self.max_escalations_per_minute,
+            self.mode
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum HardRequirement {
+    Images,
+    Audio,
+    Video,
+    Files,
+    Tools,
+    Context,
+}
+
+impl HardRequirement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Images => "image",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::Files => "file",
+            Self::Tools => "tool",
+            Self::Context => "context",
+        }
+    }
+}
 
 /// One validated tier in a generic stage cascade route.
 #[derive(Clone, Debug)]
@@ -22,8 +166,20 @@ pub struct StageTierPlan {
     pub rank: u32,
     /// Description shown to the decision judge.
     pub description: String,
-    /// Whether the tier accepts image input; `None` leaves it unconstrained.
+    /// Whether the tier accepts image input; `None` is unknown and does not satisfy a hard requirement.
     pub supports_images: Option<bool>,
+    /// Whether the tier accepts audio input.
+    pub supports_audio: Option<bool>,
+    /// Whether the tier accepts video input.
+    pub supports_video: Option<bool>,
+    /// Whether the tier accepts file attachments.
+    pub supports_files: Option<bool>,
+    /// Whether the tier accepts tool declarations and tool use.
+    pub supports_tools: Option<bool>,
+    /// Declared context window limit in tokens, when known.
+    pub context_limit_tokens: Option<u64>,
+    /// Declared soft capability proficiency in `0..=1`; never expands hard eligibility.
+    pub soft_capabilities: BTreeMap<String, f64>,
     /// Whether only the judge may select this tier in normal policy.
     pub judge_only: bool,
     /// Whether a hard requirement may force this judge-only tier.
@@ -48,6 +204,22 @@ fn valid_tier_id(id: &str) -> bool {
             character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
         })
         && !matches!(id, "any" | "judge")
+}
+
+fn flag(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "-",
+    }
+}
+
+fn valid_soft_capability_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= TIER_ID_MAX_CHARS
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        })
 }
 
 impl StageCascadePlan {
@@ -97,6 +269,40 @@ impl StageCascadePlan {
                     message: format!("reserved judge choice id cannot be a tier: {}", tier.id),
                 });
             }
+            if tier.context_limit_tokens == Some(0) {
+                return Err(LibsyError::AlgorithmError {
+                    message: format!(
+                        "tier {} context_limit_tokens must be greater than zero",
+                        tier.id
+                    ),
+                });
+            }
+            if tier.soft_capabilities.len() > MAX_SOFT_CAPABILITIES {
+                return Err(LibsyError::AlgorithmError {
+                    message: format!(
+                        "tier {} declares more than {MAX_SOFT_CAPABILITIES} soft capabilities",
+                        tier.id
+                    ),
+                });
+            }
+            for (capability, proficiency) in &tier.soft_capabilities {
+                if !valid_soft_capability_name(capability) {
+                    return Err(LibsyError::AlgorithmError {
+                        message: format!(
+                            "invalid soft capability name on tier {}: {capability}",
+                            tier.id
+                        ),
+                    });
+                }
+                if !proficiency.is_finite() || !(0.0..=1.0).contains(proficiency) {
+                    return Err(LibsyError::AlgorithmError {
+                        message: format!(
+                            "soft capability {capability} on tier {} must be between 0 and 1",
+                            tier.id
+                        ),
+                    });
+                }
+            }
         }
         let selected_default = match default_tier {
             Some(id) => tiers
@@ -130,14 +336,26 @@ impl StageCascadePlan {
             .iter()
             .map(|tier| {
                 format!(
-                    "{}:{}:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
                     tier.id,
                     tier.category.as_str(),
                     tier.rank,
-                    tier.supports_images
-                        .map_or("-", |value| if value { "1" } else { "0" }),
+                    flag(tier.supports_images),
+                    flag(tier.supports_audio),
+                    flag(tier.supports_video),
+                    flag(tier.supports_files),
+                    flag(tier.supports_tools),
+                    tier.context_limit_tokens
+                        .map_or("-".to_string(), |limit| limit.to_string()),
                     tier.judge_only,
-                    tier.allow_hard_forced_judge_only
+                    tier.allow_hard_forced_judge_only,
+                    tier.soft_capabilities
+                        .iter()
+                        .map(|(name, value)| format!("{name}={value:.4}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    tier.description.len(),
+                    tier.description.bytes().map(u32::from).sum::<u32>()
                 )
             })
             .collect::<Vec<_>>()
@@ -165,12 +383,45 @@ impl StageCascadePlan {
         self.tiers.iter().find(|tier| &tier.category == category)
     }
 
-    fn image_eligible(&self, request: &Request, tier: &StageTierPlan) -> bool {
-        !RequestCapabilityFacts::of(&request.llm_request).has_images
-            || tier.supports_images != Some(false)
+    /// Returns the first hard requirement this tier cannot satisfy for the request.
+    pub fn hard_rejection(
+        &self,
+        request: &Request,
+        tier: &StageTierPlan,
+    ) -> Option<HardRequirement> {
+        let facts = RequestCapabilityFacts::of(&request.llm_request);
+        if facts.has_images && tier.supports_images != Some(true) {
+            return Some(HardRequirement::Images);
+        }
+        if facts.has_audio && tier.supports_audio != Some(true) {
+            return Some(HardRequirement::Audio);
+        }
+        if facts.has_video && tier.supports_video != Some(true) {
+            return Some(HardRequirement::Video);
+        }
+        if facts.has_files && tier.supports_files != Some(true) {
+            return Some(HardRequirement::Files);
+        }
+        if facts.has_tools && tier.supports_tools != Some(true) {
+            return Some(HardRequirement::Tools);
+        }
+        if let Some(limit) = tier.context_limit_tokens
+            && facts.estimated_context_tokens > limit
+        {
+            return Some(HardRequirement::Context);
+        }
+        None
     }
 
-    /// Returns tiers eligible for the request's modalities, in rank order.
+    /// Returns every hard requirement no configured tier can satisfy for the request.
+    pub fn unmet_requirements(&self, request: &Request) -> BTreeSet<HardRequirement> {
+        self.tiers
+            .iter()
+            .filter_map(|tier| self.hard_rejection(request, tier))
+            .collect()
+    }
+
+    /// Returns tiers eligible for the request's hard constraints, in rank order.
     pub fn eligible_for_request<'a>(
         &'a self,
         request: &Request,
@@ -179,11 +430,29 @@ impl StageCascadePlan {
         let mut eligible = self
             .tiers
             .iter()
-            .filter(|tier| self.image_eligible(request, tier))
+            .filter(|tier| self.hard_rejection(request, tier).is_none())
             .filter(|tier| include_judge_only || !tier.judge_only)
             .collect::<Vec<_>>();
         eligible.sort_by_key(|tier| tier.rank);
         eligible
+    }
+
+    /// Returns candidate tiers for a decision, capped by `max_candidates` while preserving
+    /// the current and default tier when they are hard-eligible.
+    pub fn candidates_for_request<'a>(
+        &'a self,
+        request: &Request,
+        current: Option<&str>,
+        max_candidates: usize,
+    ) -> Vec<&'a StageTierPlan> {
+        let mut candidates = self.eligible_for_request(request, true);
+        candidates.sort_by_key(|tier| {
+            let is_current = current == Some(tier.id.as_str());
+            let is_default = tier.id == self.default_tier;
+            (!is_current && !is_default, tier.rank)
+        });
+        candidates.truncate(max_candidates.max(1));
+        candidates
     }
 
     /// Returns the default eligible tier, allowing an explicitly permitted hard-forced fallback.
@@ -201,9 +470,22 @@ impl StageCascadePlan {
             .find(|tier| tier.allow_hard_forced_judge_only);
         match forced {
             Some(tier) => Ok(tier),
-            None => Err(LibsyError::AlgorithmError {
-                message: "request does not match any eligible stage cascade tier".into(),
-            }),
+            None => {
+                let unmet = self
+                    .unmet_requirements(request)
+                    .iter()
+                    .map(|requirement| requirement.as_str())
+                    .collect::<Vec<_>>();
+                let detail = if unmet.is_empty() {
+                    "no tier accepts this request".to_string()
+                } else {
+                    format!(
+                        "no tier accepts this request: unmet hard requirements: {}",
+                        unmet.join(", ")
+                    )
+                };
+                Err(LibsyError::AlgorithmError { message: detail })
+            }
         }
     }
 }

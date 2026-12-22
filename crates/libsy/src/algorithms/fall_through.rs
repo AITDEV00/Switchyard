@@ -107,14 +107,6 @@ impl FallThrough {
         self
     }
 
-    /// Prepends a classifier, ahead of every classifier already in the
-    /// cascade. An eligibility gate uses this: a request a downstream
-    /// classifier would route to a target that cannot serve it must never
-    /// reach that classifier, because a decisive score is final.
-    pub(crate) fn with_leading_classifier(mut self, classifier: Arc<dyn Classifier>) -> Self {
-        self.classifiers.insert(0, classifier);
-        self
-    }
     /// Executes the processor and classifier sequence for wrappers and the trait entrypoint.
     pub(crate) async fn execute(&self, driver: Driver, request: Request) -> Result<RoutingOutcome> {
         let session = session_id(&request);
@@ -554,11 +546,23 @@ mod tests {
         assert!(router.tracks_answers());
         let (before, _) = run_turn(&router, echo()).await?;
         router
-            .observe_answer("unknown", AnswerSummary { final_reply: true })
+            .observe_answer(
+                "unknown",
+                AnswerSummary {
+                    final_reply: true,
+                    ..AnswerSummary::default()
+                },
+            )
             .await;
         let (unknown, _) = run_turn(&router, echo()).await?;
         router
-            .observe_answer("session-1", AnswerSummary { final_reply: true })
+            .observe_answer(
+                "session-1",
+                AnswerSummary {
+                    final_reply: true,
+                    ..AnswerSummary::default()
+                },
+            )
             .await;
         let (after, _) = run_turn(&router, echo()).await?;
         assert_eq!(
@@ -1065,11 +1069,23 @@ mod tests {
         run_request(&router, final_request, echo()).await?;
         assert_eq!(router.pending_final_states.lock().len(), 1);
         router
-            .observe_answer("session-1", AnswerSummary { final_reply: false })
+            .observe_answer(
+                "session-1",
+                AnswerSummary {
+                    final_reply: false,
+                    ..AnswerSummary::default()
+                },
+            )
             .await;
         assert_eq!(router.pending_final_states.lock().len(), 1);
         router
-            .observe_answer("session-1", AnswerSummary { final_reply: true })
+            .observe_answer(
+                "session-1",
+                AnswerSummary {
+                    final_reply: true,
+                    ..AnswerSummary::default()
+                },
+            )
             .await;
         assert!(router.pending_final_states.lock().is_empty());
         Ok(())

@@ -17,7 +17,9 @@ use crate::algorithms::llm_class::{
     CapabilityJudgeConfig, DecisionJudgeConfig, TaskClassifierConfig,
 };
 use crate::algorithms::stage::StageRouterConfig;
-use crate::algorithms::stage_cascade::plan::{StageCascadePlan, StageTierPlan};
+use crate::algorithms::stage_cascade::plan::{
+    StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageTierPlan,
+};
 use crate::algorithms::util::affinity::ClassifyTrigger;
 use crate::algorithms::util::stage::PickerMode;
 use crate::core::algorithm::{Algorithm, Call, RuntimeModels};
@@ -65,6 +67,8 @@ fn tiered_judge() -> DecisionJudgeConfig {
         cutoff: None,
         tiers: Some(tier_map()),
         judge_deadline_ms: None,
+        min_selected_probability: 0.0,
+        min_margin: 0.0,
     }
 }
 
@@ -933,6 +937,12 @@ fn generic_tiers() -> Vec<StageTierPlan> {
             rank: 0,
             description: "fast tier".into(),
             supports_images: Some(true),
+            supports_audio: None,
+            supports_video: None,
+            supports_files: None,
+            supports_tools: None,
+            context_limit_tokens: None,
+            soft_capabilities: Default::default(),
             judge_only: false,
             allow_hard_forced_judge_only: false,
         },
@@ -942,6 +952,12 @@ fn generic_tiers() -> Vec<StageTierPlan> {
             rank: 10,
             description: "balanced tier".into(),
             supports_images: Some(true),
+            supports_audio: None,
+            supports_video: None,
+            supports_files: None,
+            supports_tools: None,
+            context_limit_tokens: None,
+            soft_capabilities: Default::default(),
             judge_only: false,
             allow_hard_forced_judge_only: false,
         },
@@ -951,6 +967,12 @@ fn generic_tiers() -> Vec<StageTierPlan> {
             rank: 20,
             description: "deep tier".into(),
             supports_images: Some(false),
+            supports_audio: None,
+            supports_video: None,
+            supports_files: None,
+            supports_tools: None,
+            context_limit_tokens: None,
+            soft_capabilities: Default::default(),
             judge_only: false,
             allow_hard_forced_judge_only: false,
         },
@@ -960,6 +982,12 @@ fn generic_tiers() -> Vec<StageTierPlan> {
             rank: 30,
             description: "math tier".into(),
             supports_images: Some(true),
+            supports_audio: None,
+            supports_video: None,
+            supports_files: None,
+            supports_tools: None,
+            context_limit_tokens: None,
+            soft_capabilities: Default::default(),
             judge_only: false,
             allow_hard_forced_judge_only: false,
         },
@@ -997,6 +1025,43 @@ fn generic_cascade() -> Arc<dyn Algorithm> {
                 recent_turn_window: None,
             },
         }),
+        ..StageRouterConfig::new(PickerMode::EfficientFirst, 0.5)
+    };
+    Arc::new(StageCascade::new(config).expect("valid generic cascade"))
+}
+
+fn generic_cascade_with_policy(policy: StageCascadePolicyConfig) -> Arc<dyn Algorithm> {
+    let plan = StageCascadePlan::new(generic_tiers(), Some("fast")).expect("valid plan");
+    let judge = DecisionJudgeConfig {
+        choices: generic_tiers()
+            .into_iter()
+            .map(|tier| DecisionChoice {
+                id: tier.id,
+                description: tier.description,
+            })
+            .collect(),
+        tiers: Some(
+            generic_tiers()
+                .into_iter()
+                .map(|tier| (tier.id, tier.category))
+                .collect(),
+        ),
+        instructions: Some("pick a tier".into()),
+        ..Default::default()
+    };
+    let config = StageRouterConfig {
+        route_plan: Some(plan),
+        llm_fallback: Some(LlmFallback {
+            target: Some(target(JUDGE)),
+            config: TaskClassifierConfig {
+                judge: CapabilityJudgeConfig::Decision(judge),
+                fail_open: true,
+                classify_trigger: ClassifyTrigger::EveryRequest,
+                message_hash_fallback: false,
+                recent_turn_window: None,
+            },
+        }),
+        policy,
         ..StageRouterConfig::new(PickerMode::EfficientFirst, 0.5)
     };
     Arc::new(StageCascade::new(config).expect("valid generic cascade"))
@@ -1171,5 +1236,75 @@ async fn generic_tier_deescalates_only_after_verified_recovery() -> Result<()> {
         recorder.serve(),
     );
     assert_eq!(second.await?.selected_model_id()?.as_str(), "fast");
+    Ok(())
+}
+
+#[test]
+fn generic_hard_constraints_filter_tools_and_context_without_engine_changes() -> Result<()> {
+    let mut tiers = generic_tiers();
+    tiers[0].supports_tools = Some(false);
+    tiers[1].supports_tools = Some(true);
+    tiers[0].context_limit_tokens = Some(10);
+    let plan = StageCascadePlan::new(tiers, Some("fast"))?;
+    let mut request = session_request("run the repository tests");
+    request
+        .llm_request
+        .tools
+        .push(switchyard_protocol::Tool::Function(
+            switchyard_protocol::ToolDefinition {
+                name: "bash".into(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+                strict: None,
+            },
+        ));
+    let eligible = plan.eligible_for_request(&request, false);
+    assert!(eligible.iter().all(|tier| tier.id != "fast"));
+    assert!(eligible.iter().any(|tier| tier.id == "balanced"));
+    assert_eq!(
+        plan.hard_rejection(&request, plan.tier("fast").unwrap()),
+        Some(super::plan::HardRequirement::Tools)
+    );
+    let too_large = session_request(&"x".repeat(200));
+    assert_eq!(
+        plan.hard_rejection(&too_large, plan.tier("fast").unwrap()),
+        Some(super::plan::HardRequirement::Context)
+    );
+    Ok(())
+}
+
+#[test]
+fn generic_plan_validates_soft_capabilities_and_context_limits() {
+    let mut tiers = generic_tiers();
+    tiers[0].soft_capabilities.insert("debugging".into(), 0.8);
+    let plan = StageCascadePlan::new(tiers.clone(), Some("fast")).expect("valid plan");
+    assert!(plan.fingerprint.contains("debugging=0.8000"));
+    let mut invalid = tiers;
+    invalid[0].soft_capabilities.insert("debugging".into(), 1.5);
+    assert!(StageCascadePlan::new(invalid, Some("fast")).is_err());
+    let mut zero = generic_tiers();
+    zero[0].context_limit_tokens = Some(0);
+    assert!(StageCascadePlan::new(zero, Some("fast")).is_err());
+}
+
+#[tokio::test]
+async fn observe_policy_records_but_does_not_serve_a_switch() -> Result<()> {
+    let algorithm = generic_cascade_with_policy(StageCascadePolicyConfig {
+        mode: StageCascadePolicyMode::Observe,
+        ..Default::default()
+    });
+    let recorder = Arc::new(Recorder::default());
+    let models = Arc::new(RuntimeModels::new(generic_runtime_models()));
+    let mut request = failing_tool_request(3);
+    request.metadata = Some(Metadata {
+        session_id: Some("session-1".to_string()),
+        ..Default::default()
+    });
+    let outcome = crate::drive(algorithm, request, models, recorder.serve()).await?;
+    assert_eq!(
+        outcome.selected_model_id()?.as_str(),
+        "fast",
+        "observe mode must not serve the proposed escalation"
+    );
     Ok(())
 }

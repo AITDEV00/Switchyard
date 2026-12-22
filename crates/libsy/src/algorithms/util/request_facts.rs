@@ -12,18 +12,32 @@
 
 use switchyard_protocol::{ContentBlock, LlmRequest};
 
-/// The input modalities a request actually uses, as decoded content.
+/// The input modalities and hard requirements a request actually uses.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RequestCapabilityFacts {
     /// Any image block in the conversation, instructions, or tool results.
     pub has_images: bool,
+    /// Any audio block in the conversation, instructions, or tool results.
+    pub has_audio: bool,
+    /// Any video block in the conversation, instructions, or tool results.
+    pub has_video: bool,
+    /// Any file attachment in the conversation, instructions, or tool results.
+    pub has_files: bool,
+    /// Whether the request declares tools to the model.
+    pub has_tools: bool,
+    /// Conservative input plus output token estimate for context-window fit.
+    pub estimated_context_tokens: u64,
 }
 
 impl RequestCapabilityFacts {
     /// Scans the whole effective conversation: instructions, messages, and
     /// media nested inside tool-result content.
     pub fn of(request: &LlmRequest) -> Self {
-        let mut facts = Self::default();
+        let mut facts = Self {
+            has_tools: !request.tools.is_empty(),
+            ..Self::default()
+        };
+        let mut text_bytes: u64 = 0;
         for content in request
             .instructions
             .iter()
@@ -35,20 +49,55 @@ impl RequestCapabilityFacts {
                     .map(|message| message.content.as_slice()),
             )
         {
-            scan(content, &mut facts);
+            scan(content, &mut facts, &mut text_bytes);
         }
+        if !request.tools.is_empty() {
+            text_bytes = text_bytes.saturating_add(
+                serde_json::to_string(&request.tools)
+                    .map(|tools| tools.len() as u64)
+                    .unwrap_or(0),
+            );
+        }
+        let media_tokens = (facts.has_images as u64) * 512
+            + (facts.has_audio as u64) * 512
+            + (facts.has_video as u64) * 1024
+            + (facts.has_files as u64) * 512;
+        let text_tokens = text_bytes.div_ceil(4);
+        facts.estimated_context_tokens = text_tokens
+            .saturating_add(media_tokens)
+            .saturating_add(request.output.max_output_tokens.unwrap_or(0));
         facts
     }
 }
 
-// Recurses into tool-result content the same way translation does: a block
-// either decides a fact or, when it can nest, hands its content down.
-fn scan(content: &[ContentBlock], facts: &mut RequestCapabilityFacts) {
+fn scan(content: &[ContentBlock], facts: &mut RequestCapabilityFacts, text_bytes: &mut u64) {
     for block in content {
         match block {
+            ContentBlock::Text { text }
+            | ContentBlock::Reasoning { text, .. }
+            | ContentBlock::Refusal { text } => {
+                *text_bytes = text_bytes.saturating_add(text.len() as u64);
+            }
             ContentBlock::Image { .. } => facts.has_images = true,
-            ContentBlock::ToolResult(result) => scan(&result.content, facts),
-            _ => {}
+            ContentBlock::Audio { .. } => facts.has_audio = true,
+            ContentBlock::Video { .. } => facts.has_video = true,
+            ContentBlock::File { .. } => facts.has_files = true,
+            ContentBlock::ToolCall(call) => {
+                *text_bytes = text_bytes.saturating_add(
+                    call.arguments.to_string().len() as u64 + call.name.len() as u64,
+                );
+            }
+            ContentBlock::ToolResult(result) => scan(&result.content, facts, text_bytes),
+            ContentBlock::Unknown { raw, .. } => {
+                *text_bytes = text_bytes.saturating_add(raw.to_string().len() as u64);
+            }
+            ContentBlock::Mcp(mcp) => {
+                *text_bytes = text_bytes.saturating_add(
+                    serde_json::to_string(mcp)
+                        .map(|value| value.len() as u64)
+                        .unwrap_or(0),
+                );
+            }
         }
     }
 }
@@ -76,10 +125,13 @@ mod tests {
     #[test]
     fn text_only_request_has_no_facts() {
         let request = image_request(vec![text("hello")]);
-        assert_eq!(
-            RequestCapabilityFacts::of(&request),
-            RequestCapabilityFacts { has_images: false }
-        );
+        let facts = RequestCapabilityFacts::of(&request);
+        assert!(!facts.has_images);
+        assert!(!facts.has_audio);
+        assert!(!facts.has_video);
+        assert!(!facts.has_files);
+        assert!(!facts.has_tools);
+        assert!(facts.estimated_context_tokens > 0);
     }
 
     #[test]

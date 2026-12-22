@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
 use super::ledger::{SessionLedgerStore, classify_tool_signals};
 use super::observe::{DecisionObservation, ObservationEmitter};
-use super::plan::{StageCascadePlan, StageTierPlan};
+use super::plan::{
+    StageCascadePlan, StageCascadePolicyConfig, StageCascadePolicyMode, StageTierPlan,
+};
 use crate::algorithms::fall_through::FallThrough;
 use crate::algorithms::llm_class::{LlmClassifierConfig, LlmTaskClassifier};
 use crate::algorithms::stage::StageRouterConfig;
@@ -26,6 +30,9 @@ use switchyard_protocol::{Request, Response};
 
 const CURRENT_TIER_KEY: &str = "stage_tier_current";
 const SOURCE_KEY: &str = "stage_tier_source";
+const LAST_DECISION_CONTEXT_KEY: &str = "stage_tier_decision_context";
+const PROPOSED_TIER_KEY: &str = "stage_tier_proposed";
+const LAST_DECISION_COMPLETED_KEY: &str = "stage_tier_decision_completed";
 const HOLD_PREFIX: &str = "stage_tier_hold:";
 
 fn hold_key(id: &str) -> String {
@@ -56,11 +63,6 @@ impl Classifier for TierEligibilityGate {
         request: &mut Request,
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)> {
-        if !crate::algorithms::util::request_facts::RequestCapabilityFacts::of(&request.llm_request)
-            .has_images
-        {
-            return Ok((Classification::Ambiguous(vec![]), None));
-        }
         let eligible = self.plan.eligible_for_request(request, false);
         if eligible.is_empty() {
             let forced = self
@@ -69,21 +71,23 @@ impl Classifier for TierEligibilityGate {
                 .into_iter()
                 .find(|tier| tier.allow_hard_forced_judge_only);
             let Some(tier) = forced else {
-                return Err(LibsyError::AlgorithmError {
-                    message: "request does not match any eligible stage cascade tier".into(),
-                });
+                return Err(self.plan.default_for_request(request).err().unwrap_or(
+                    LibsyError::AlgorithmError {
+                        message: "request does not match any eligible stage cascade tier".into(),
+                    },
+                ));
             };
             return self.choose(state, driver, tier, "hard_forced");
         }
-        let default = self.plan.default_for_request(request)?;
-        let has_constraint = self
+        if !self
             .plan
             .tiers
             .iter()
-            .any(|tier| tier.supports_images == Some(false));
-        if !has_constraint {
+            .any(|tier| self.plan.hard_rejection(request, tier).is_some())
+        {
             return Ok((Classification::Ambiguous(vec![]), None));
         }
+        let default = self.plan.default_for_request(request)?;
         let chosen = if state.tool_signals.as_ref().is_some_and(escalated) {
             eligible.last().copied().unwrap_or(default)
         } else {
@@ -93,7 +97,7 @@ impl Classifier for TierEligibilityGate {
                 .copied()
                 .unwrap_or(default)
         };
-        self.choose(state, driver, chosen, "modality_eligibility")
+        self.choose(state, driver, chosen, "hard_eligibility")
     }
 }
 
@@ -135,6 +139,8 @@ struct TierStageClassifier {
     capable_hold_turns: i64,
     ledger: Arc<SessionLedgerStore>,
     observer: Option<Arc<ObservationEmitter>>,
+    policy: StageCascadePolicyConfig,
+    escalation_budget: Arc<parking_lot::Mutex<BTreeMap<String, (Instant, u32)>>>,
 }
 
 impl TierStageClassifier {
@@ -144,6 +150,7 @@ impl TierStageClassifier {
         confidence_threshold: f64,
         capable_hold_turns: i64,
         observer: Option<Arc<ObservationEmitter>>,
+        policy: StageCascadePolicyConfig,
     ) -> Self {
         Self {
             plan,
@@ -152,7 +159,25 @@ impl TierStageClassifier {
             capable_hold_turns,
             ledger: Arc::new(SessionLedgerStore::default()),
             observer,
+            policy,
+            escalation_budget: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    fn consume_unknown_capacity_budget(&self, tier: &str) -> bool {
+        let now = Instant::now();
+        let mut budgets = self.escalation_budget.lock();
+        budgets.retain(|_, (window_start, _)| {
+            now.saturating_duration_since(*window_start) < Duration::from_secs(60)
+        });
+        let entry = budgets
+            .entry(tier.to_string())
+            .or_insert((now, self.policy.max_escalations_per_minute));
+        if entry.1 == 0 {
+            return false;
+        }
+        entry.1 -= 1;
+        true
     }
 
     fn consume_hold<'a>(
@@ -213,6 +238,10 @@ impl TierStageClassifier {
         }
         let default = self.plan.default_for_request(request)?;
         if let Some(held) = self.consume_hold(state, &eligible) {
+            state.extra.insert(
+                SOURCE_KEY.to_string(),
+                StateValue::String("capable_hold".to_string()),
+            );
             let target = driver.first_model_for(&held.category)?.clone();
             record_routing_decision(DecisionSource::CapableHold, driver.provider_model(&target));
             driver.set_evidence(serde_json::json!({
@@ -239,17 +268,38 @@ impl TierStageClassifier {
             .unwrap_or(default);
         let observation = classify_tool_signals(state.tool_signals.as_ref());
         let ledger = self.ledger.record(request, &current.id, observation);
+        let last_was_judge = matches!(
+            state.extra.get(SOURCE_KEY),
+            Some(StateValue::String(source)) if source == "llm_classifier"
+        );
         let Some(signal) = state.tool_signals.clone() else {
-            if has_hard_text_cue(request) {
+            if has_hard_text_cue(request)
+                || crate::algorithms::util::request_facts::RequestCapabilityFacts::of(
+                    &request.llm_request,
+                )
+                .has_images
+            {
                 return Ok((Classification::Ambiguous(vec![]), None));
             }
-            let selected =
-                if !current.judge_only && current.rank > default.rank && !ledger.recovery_ready() {
-                    current
-                } else {
-                    default
-                };
-            return self.resolved(state, driver, selected, DecisionSource::NoSignal, None);
+            let selected = if !current.judge_only
+                && current.rank > default.rank
+                && !ledger.recovery_ready_with(self.policy.min_recovery_streak)
+                && !last_was_judge
+            {
+                current
+            } else {
+                default
+            };
+            return self.apply_policy(
+                state,
+                driver,
+                request,
+                current,
+                selected,
+                DecisionSource::NoSignal,
+                None,
+                &ledger,
+            );
         };
         let outcome = pick_tier(&signal, self.mode, self.confidence_threshold);
         match outcome {
@@ -261,7 +311,13 @@ impl TierStageClassifier {
                 ..
             } => {
                 let wants_escalation = tier == Tier::Capable;
-                let source = if source == DecisionSource::NoSignal && has_hard_text_cue(request) {
+                let source = if source == DecisionSource::NoSignal
+                    && (has_hard_text_cue(request)
+                        || crate::algorithms::util::request_facts::RequestCapabilityFacts::of(
+                            &request.llm_request,
+                        )
+                        .has_images)
+                {
                     return Ok((Classification::Ambiguous(vec![]), None));
                 } else {
                     source
@@ -279,16 +335,26 @@ impl TierStageClassifier {
                         .unwrap_or(current)
                 } else if !current.judge_only
                     && current.rank > lower.rank
-                    && !ledger.recovery_ready()
+                    && !ledger.recovery_ready_with(self.policy.min_recovery_streak)
+                    && !last_was_judge
                 {
                     current
                 } else {
                     lower
                 };
-                let (selected, source) = if wants_escalation
-                    && source != DecisionSource::Override
-                    && capacity::allows_escalation(request, &proposed.id) == Some(false)
-                {
+                let capacity_decision = if wants_escalation && source != DecisionSource::Override {
+                    Some(capacity::escalation_decision(request, &proposed.id))
+                } else {
+                    None
+                };
+                let capacity_allowed = match capacity_decision {
+                    Some(capacity::CapacityDecision::Denied) => false,
+                    Some(capacity::CapacityDecision::Unknown) => {
+                        self.consume_unknown_capacity_budget(&proposed.id)
+                    }
+                    Some(capacity::CapacityDecision::Allowed) | None => true,
+                };
+                let (selected, source) = if !capacity_allowed {
                     (
                         if eligible.iter().any(|tier| tier.id == current.id) {
                             current
@@ -300,9 +366,52 @@ impl TierStageClassifier {
                 } else {
                     (proposed, source)
                 };
-                self.resolved(state, driver, selected, source, confidence)
+                self.apply_policy(
+                    state, driver, request, current, selected, source, confidence, &ledger,
+                )
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_policy(
+        &self,
+        state: &mut State,
+        driver: &Driver,
+        request: &Request,
+        current: &StageTierPlan,
+        selected: &StageTierPlan,
+        source: DecisionSource,
+        confidence: Option<f64>,
+        ledger: &super::ledger::LedgerSnapshot,
+    ) -> Result<(Classification, Option<Response>)> {
+        let switch = selected.id != current.id;
+        let action = if switch && self.policy.mode != StageCascadePolicyMode::Enforce {
+            "observed"
+        } else if switch
+            && (ledger.agent_switches >= self.policy.max_switches_per_agent
+                || ledger.session_switches >= self.policy.max_switches_per_session)
+        {
+            "budget_denied"
+        } else {
+            "served"
+        };
+        state.extra.insert(
+            PROPOSED_TIER_KEY.to_string(),
+            StateValue::String(selected.id.clone()),
+        );
+        let chosen = if action == "served" {
+            selected
+        } else {
+            current
+        };
+        let chosen_source = match action {
+            "observed" => DecisionSource::PolicyObserved,
+            "budget_denied" => DecisionSource::SwitchBudgetDenied,
+            _ => source,
+        };
+        let _ = request;
+        self.resolved(state, driver, chosen, chosen_source, confidence)
     }
 
     fn resolved(
@@ -371,26 +480,59 @@ impl Processor for TierStageClassifier {
                 let ledger = self.ledger.peek(request, &tier.id);
                 let candidates = self
                     .plan
-                    .eligible_for_request(request, false)
+                    .candidates_for_request(
+                        request,
+                        previous.as_deref(),
+                        self.policy.max_candidates,
+                    )
                     .into_iter()
                     .map(|tier| tier.id.as_str())
                     .collect::<Vec<_>>();
-                observer.emit_decision(
-                    request,
-                    &DecisionObservation {
-                        plan_fingerprint: &self.plan.fingerprint,
-                        source: &source,
-                        selected_tier: &tier.id,
-                        selected_rank: tier.rank,
-                        category: tier.category.as_str(),
-                        provider_model: driver.provider_model(selected_model_id).as_str(),
-                        confidence: None,
-                        prior_tier: previous.as_deref(),
-                        candidates,
-                        outcome: observation.class,
-                        rounds_in_tier: ledger.rounds_in_tier,
-                        recovery_ready: ledger.recovery_ready(),
-                    },
+                let proposed = state
+                    .extra
+                    .get(PROPOSED_TIER_KEY)
+                    .and_then(|value| match value {
+                        StateValue::String(tier) => Some(tier.clone()),
+                        _ => None,
+                    });
+                let action = if source == "policy_observed" {
+                    "observed"
+                } else if source == "switch_budget_denied" {
+                    "budget_denied"
+                } else {
+                    "served"
+                };
+                let decision_id = uuid::Uuid::now_v7().to_string();
+                let decision_observation = DecisionObservation {
+                    decision_id: &decision_id,
+                    plan_fingerprint: &self.plan.fingerprint,
+                    source: &source,
+                    selected_tier: &tier.id,
+                    selected_rank: tier.rank,
+                    category: tier.category.as_str(),
+                    provider_model: driver.provider_model(selected_model_id).as_str(),
+                    confidence: None,
+                    prior_tier: previous.as_deref(),
+                    candidates,
+                    outcome: observation.class,
+                    rounds_in_tier: ledger.rounds_in_tier,
+                    recovery_ready: ledger.recovery_ready_with(self.policy.min_recovery_streak),
+                    policy_mode: self.policy.mode.as_str(),
+                    policy_fingerprint: &self.policy.fingerprint(),
+                    agent_switches: ledger.agent_switches,
+                    session_switches: ledger.session_switches,
+                    proposed_tier: proposed.as_deref(),
+                    action,
+                };
+                observer.emit_decision(request, &decision_observation);
+                state.extra.remove(PROPOSED_TIER_KEY);
+                state.extra.insert(
+                    LAST_DECISION_CONTEXT_KEY.to_string(),
+                    StateValue::String(observer.decision_context(request, &decision_observation)),
+                );
+                state.extra.insert(
+                    LAST_DECISION_COMPLETED_KEY.to_string(),
+                    StateValue::Bool(false),
                 );
             }
             let previous = state
@@ -403,7 +545,16 @@ impl Processor for TierStageClassifier {
                     StateValue::String(id) => self.plan.tier(&id).cloned(),
                     _ => None,
                 });
-            if previous.is_some_and(|previous| tier.rank > previous.rank) {
+            if previous.is_some_and(|previous| tier.rank > previous.rank)
+                && tier.rank
+                    < self
+                        .plan
+                        .tiers
+                        .iter()
+                        .map(|tier| tier.rank)
+                        .max()
+                        .unwrap_or(tier.rank)
+            {
                 self.set_hold(state, tier);
             }
         }
@@ -434,15 +585,43 @@ impl Classifier for TierStageClassifier {
             .tool_signals
             .as_ref()
             .is_some_and(|signals| signals.edits_since_verification || signals.verification_failed);
-        if !unverified {
-            return;
+        if unverified {
+            let key = "unverified_completion";
+            let next = match state.extra.get(key) {
+                Some(StateValue::Count(count)) => count.saturating_add(1),
+                _ => 1,
+            };
+            state.extra.insert(key.to_string(), StateValue::Count(next));
         }
-        let key = "unverified_completion";
-        let next = match state.extra.get(key) {
-            Some(StateValue::Count(count)) => count.saturating_add(1),
-            _ => 1,
-        };
-        state.extra.insert(key.to_string(), StateValue::Count(next));
+        if let Some(observer) = &self.observer {
+            let already_completed = matches!(
+                state.extra.get(LAST_DECISION_COMPLETED_KEY),
+                Some(StateValue::Bool(true))
+            );
+            let context =
+                state
+                    .extra
+                    .get(LAST_DECISION_CONTEXT_KEY)
+                    .and_then(|value| match value {
+                        StateValue::String(context) => Some(context.clone()),
+                        _ => None,
+                    });
+            if !already_completed && let Some(context) = context {
+                let outcome = classify_tool_signals(state.tool_signals.as_ref());
+                observer.emit_turn_completion(
+                    &context,
+                    answer.final_reply,
+                    outcome.class,
+                    unverified,
+                    answer.input_tokens,
+                    answer.output_tokens,
+                );
+                state.extra.insert(
+                    LAST_DECISION_COMPLETED_KEY.to_string(),
+                    StateValue::Bool(true),
+                );
+            }
+        }
     }
 }
 
@@ -551,6 +730,7 @@ pub(crate) fn build_tiered_route(config: StageRouterConfig) -> Result<FallThroug
         config.confidence_threshold,
         config.capable_hold_turns,
         observer,
+        config.policy,
     ));
     let mut route = FallThrough::new_with_state()
         .with_name("stage_cascade")

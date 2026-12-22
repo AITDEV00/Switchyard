@@ -156,6 +156,16 @@ pub(crate) struct DeploymentConfig {
     routes: BTreeMap<String, RouteConfig>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TargetCapabilityDeclarations {
+    supports_images: Option<bool>,
+    supports_audio: Option<bool>,
+    supports_video: Option<bool>,
+    supports_files: Option<bool>,
+    supports_tools: Option<bool>,
+    context_limit_tokens: Option<u64>,
+}
+
 #[derive(Debug)]
 pub(crate) struct RouteConfig {
     pub(crate) id: ModelId,
@@ -438,7 +448,19 @@ impl DeploymentConfig {
         let declarations = self
             .targets
             .iter()
-            .map(|(name, target)| (name.clone(), target.supports_images))
+            .map(|(name, target)| {
+                (
+                    name.clone(),
+                    TargetCapabilityDeclarations {
+                        supports_images: target.supports_images,
+                        supports_audio: target.supports_audio,
+                        supports_video: target.supports_video,
+                        supports_files: target.supports_files,
+                        supports_tools: target.supports_tools,
+                        context_limit_tokens: target.context_limit_tokens,
+                    },
+                )
+            })
             .collect::<BTreeMap<_, _>>();
         for route in self.routes.values_mut() {
             match &mut route.algorithm {
@@ -450,17 +472,30 @@ impl DeploymentConfig {
                     ..
                 } => {
                     *tier_capabilities = libsy::TierCapabilities {
-                        capable_vision: declarations.get(capable_target).copied().flatten(),
-                        efficient_vision: declarations.get(efficient_target).copied().flatten(),
-                        reasoner_vision: declarations.get(reasoner_target).copied().flatten(),
+                        capable_vision: declarations
+                            .get(capable_target)
+                            .and_then(|declaration| declaration.supports_images),
+                        efficient_vision: declarations
+                            .get(efficient_target)
+                            .and_then(|declaration| declaration.supports_images),
+                        reasoner_vision: declarations
+                            .get(reasoner_target)
+                            .and_then(|declaration| declaration.supports_images),
                     };
                 }
                 AlgorithmSpec::StageCascadeTiers { tiers, .. } => {
                     for tier in tiers {
-                        if tier.supports_images.is_none() {
-                            tier.supports_images =
-                                declarations.get(&tier.target).copied().flatten();
-                        }
+                        let Some(declaration) = declarations.get(&tier.target) else {
+                            continue;
+                        };
+                        tier.supports_images = tier.supports_images.or(declaration.supports_images);
+                        tier.supports_audio = tier.supports_audio.or(declaration.supports_audio);
+                        tier.supports_video = tier.supports_video.or(declaration.supports_video);
+                        tier.supports_files = tier.supports_files.or(declaration.supports_files);
+                        tier.supports_tools = tier.supports_tools.or(declaration.supports_tools);
+                        tier.context_limit_tokens = tier
+                            .context_limit_tokens
+                            .or(declaration.context_limit_tokens);
                     }
                 }
                 _ => {}
@@ -1633,6 +1668,16 @@ struct TargetConfig {
     /// declarations of its answer tiers to keep image-carrying requests away
     /// from a tier that would reject them.
     supports_images: Option<bool>,
+    /// Whether this target accepts audio input.
+    supports_audio: Option<bool>,
+    /// Whether this target accepts video input.
+    supports_video: Option<bool>,
+    /// Whether this target accepts file attachments.
+    supports_files: Option<bool>,
+    /// Whether this target accepts tool declarations and tool use.
+    supports_tools: Option<bool>,
+    /// Declared context window limit in tokens.
+    context_limit_tokens: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -4689,6 +4734,26 @@ instructions = "pick a tier"
             models.models_for(&Category::Judge),
             [ModelId::from("upstream/clever")]
         );
+        Ok(())
+    }
+    #[test]
+    fn stage_cascade_tiers_policy_and_hard_capabilities_parse() -> RunnerResult<()> {
+        let config = STAGE_CASCADE_TIERS_CONFIG
+            .replace(
+                "[targets.fast]\nid = \"upstream/fast\"\nllm_client = \"answers\"",
+                "[targets.fast]\nid = \"upstream/fast\"\nllm_client = \"answers\"\nsupports_tools = true\ncontext_limit_tokens = 200000",
+            )
+            .replace(
+                "[routes.auto.classifier]",
+                "[routes.auto.policy]\nmode = \"observe\"\nmin_recovery_streak = 3\nmax_switches_per_agent = 2\nmax_switches_per_session = 4\n\n[routes.auto.classifier]",
+            );
+        let state = runner_from_toml(&config)?;
+        assert!(state.route("adeo/auto").is_some());
+        let invalid = STAGE_CASCADE_TIERS_CONFIG.replace(
+            "[routes.auto.classifier]",
+            "[routes.auto.policy]\nmin_recovery_streak = 0\n\n[routes.auto.classifier]",
+        );
+        assert!(runner_from_toml(&invalid).is_err());
         Ok(())
     }
 }

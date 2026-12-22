@@ -234,6 +234,10 @@ pub enum DecisionSource {
     LlmClassifier,
     /// Capacity headroom kept the turn off a saturated higher tier.
     CapacityDenied,
+    /// The per-agent or per-session switch budget kept the turn on its current tier.
+    SwitchBudgetDenied,
+    /// Observe or shadow policy recorded the proposed switch without serving it.
+    PolicyObserved,
     /// The turn had no routing signal, so it landed on the picker's default tier.
     NoSignal,
     /// Nothing resolved the turn, so it landed on the picker's default tier.
@@ -251,6 +255,8 @@ impl DecisionSource {
             Self::Ambiguous => "ambiguous",
             Self::LlmClassifier => "llm-classifier",
             Self::CapacityDenied => "capacity_denied",
+            Self::SwitchBudgetDenied => "switch_budget_denied",
+            Self::PolicyObserved => "policy_observed",
             Self::NoSignal => "no_signal",
             Self::FallOpen => "fall_open",
         }

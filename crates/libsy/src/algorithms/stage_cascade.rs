@@ -37,10 +37,10 @@ pub mod plan;
 mod tiers;
 
 use super::fall_through::FallThrough;
-use super::stage::{StageRouterConfig, build_stage_route};
+use super::stage::StageRouterConfig;
 use crate::Result;
 use crate::core::algorithm::{Algorithm, Driver, RoutingOutcome};
-use eligibility::ModalityGate;
+use plan::{MAX_TIERS, StageCascadePlan, StageTierPlan};
 
 #[cfg(test)]
 mod tests;
@@ -71,6 +71,7 @@ impl StageCascade {
     /// includes a fallback judge that is absent, retains verdicts, or is not a
     /// tiered decision judge.
     pub fn new(config: StageRouterConfig) -> Result<Self> {
+        config.policy.validate()?;
         if config.route_plan.is_some() {
             return Ok(Self {
                 route: tiers::build_tiered_route(config)?,
@@ -88,18 +89,75 @@ impl StageCascade {
                 message: "stage_cascade requires a decision judge with tier choices".to_string(),
             });
         }
-        let tier_capabilities = config.tier_capabilities;
-        let mut route = build_stage_route(config, false)?;
-        if tier_capabilities.is_constrained() {
-            // Eligibility leads the cascade. The signal scorer has already run
-            // as a processor, so its escalation facts are in the state the gate
-            // reads: an image turn escalates among the eligible tiers rather
-            // than losing the escalation, and no downstream classifier — the
-            // override, the hold, or the judge — can score an excluded tier.
-            route = route.with_leading_classifier(Arc::new(ModalityGate::new(tier_capabilities)));
-        }
-        Ok(Self { route })
+        let route_plan = legacy_route_plan(&config)?;
+        let config = StageRouterConfig {
+            route_plan: Some(route_plan),
+            ..config
+        };
+        Ok(Self {
+            route: tiers::build_tiered_route(config)?,
+        })
     }
+}
+
+fn legacy_route_plan(config: &StageRouterConfig) -> Result<StageCascadePlan> {
+    let capabilities = config.tier_capabilities;
+    let tiers = vec![
+        StageTierPlan {
+            id: "efficient".into(),
+            category: switchyard_protocol::Category::Efficient,
+            rank: 0,
+            description: "ordinary work on the efficient model".into(),
+            supports_images: Some(capabilities.efficient_vision.unwrap_or(true)),
+            supports_audio: Some(true),
+            supports_video: Some(true),
+            supports_files: Some(true),
+            supports_tools: Some(true),
+            context_limit_tokens: None,
+            soft_capabilities: Default::default(),
+            judge_only: false,
+            allow_hard_forced_judge_only: false,
+        },
+        StageTierPlan {
+            id: "capable".into(),
+            category: switchyard_protocol::Category::Capable,
+            rank: 10,
+            description: "difficult coding and recovery on the capable model".into(),
+            supports_images: Some(capabilities.capable_vision.unwrap_or(true)),
+            supports_audio: Some(true),
+            supports_video: Some(true),
+            supports_files: Some(true),
+            supports_tools: Some(true),
+            context_limit_tokens: None,
+            soft_capabilities: Default::default(),
+            judge_only: false,
+            allow_hard_forced_judge_only: false,
+        },
+        StageTierPlan {
+            id: "reasoner".into(),
+            category: switchyard_protocol::Category::Reasoner,
+            rank: 20,
+            description: "reasoning-heavy turns on the reasoner model".into(),
+            supports_images: Some(capabilities.reasoner_vision.unwrap_or(true)),
+            supports_audio: Some(true),
+            supports_video: Some(true),
+            supports_files: Some(true),
+            supports_tools: Some(true),
+            context_limit_tokens: None,
+            soft_capabilities: Default::default(),
+            judge_only: false,
+            allow_hard_forced_judge_only: false,
+        },
+    ];
+    debug_assert!(tiers.len() <= MAX_TIERS);
+    let default_tier = config.mode.default_tier();
+    StageCascadePlan::new(
+        tiers,
+        Some(match default_tier {
+            super::util::stage::Tier::Capable => "capable",
+            super::util::stage::Tier::Efficient => "efficient",
+        }),
+    )
 }
 
 #[async_trait]

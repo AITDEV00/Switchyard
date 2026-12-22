@@ -106,6 +106,10 @@ pub struct DecisionJudgeConfig {
     pub tiers: Option<BTreeMap<String, Category>>,
     /// Whole-consultation deadline for the decision call in milliseconds.
     pub judge_deadline_ms: Option<u64>,
+    /// Minimum selected-choice probability required when probabilities are returned.
+    pub min_selected_probability: f64,
+    /// Minimum lead over the runner-up choice required when probabilities are returned.
+    pub min_margin: f64,
 }
 
 impl Default for DecisionJudgeConfig {
@@ -126,6 +130,8 @@ impl Default for DecisionJudgeConfig {
             apply_cutoff_to: CAPABLE_FIRST.into(),
             tiers: None,
             judge_deadline_ms: None,
+            min_selected_probability: 0.0,
+            min_margin: 0.0,
         }
     }
 }
@@ -172,6 +178,13 @@ impl DecisionJudgeConfig {
         if self.judge_deadline_ms == Some(0) {
             return Err(LibsyError::AlgorithmError {
                 message: "decision judge_deadline_ms must be at least 1".into(),
+            });
+        }
+        if !(0.0..=1.0).contains(&self.min_selected_probability)
+            || !(0.0..=1.0).contains(&self.min_margin)
+        {
+            return Err(LibsyError::AlgorithmError {
+                message: "decision confidence bands must be between 0 and 1".into(),
             });
         }
         Ok(())
@@ -518,6 +531,30 @@ impl DecisionClassifier {
                 return Err(LibsyError::invalid_decision(
                     judge.clone(),
                     "decision selection disagrees with its probability distribution",
+                ));
+            }
+            let best_other = probabilities
+                .iter()
+                .filter(|(id, _)| id.as_str() != selected)
+                .map(|(_, probability)| probability.0)
+                .fold(0.0_f64, f64::max);
+            if selected_value.0 < self.config.min_selected_probability {
+                return Err(LibsyError::invalid_decision(
+                    judge.clone(),
+                    format!(
+                        "decision selected probability {:.3} is below the configured band {:.3}",
+                        selected_value.0, self.config.min_selected_probability
+                    ),
+                ));
+            }
+            if selected_value.0 - best_other < self.config.min_margin {
+                return Err(LibsyError::invalid_decision(
+                    judge.clone(),
+                    format!(
+                        "decision margin {:.3} is below the configured band {:.3}",
+                        selected_value.0 - best_other,
+                        self.config.min_margin
+                    ),
                 ));
             }
         }
