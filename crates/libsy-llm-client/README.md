@@ -304,7 +304,7 @@ algorithm must inspect, before returning them to the algorithm. They retain the
 provider events for replay. After the configured retries, a client failure stops
 `run` or `decide` by default. Calls with `CallModel::recover_errors` enabled return
 the error to the algorithm so it can apply its fallback policy. Capability
-classifiers and advisor consults default to `fail_open = true`. Set `fail_open = false`
+classifiers default to `fail_open = true`. Set `fail_open = false`
 to stop the request on their client failures. Recovery includes client errors and
 deadlines during stream collection. Custom hosts can honor the same flag when serving calls.
 

@@ -824,7 +824,7 @@ impl LlmTaskClassifier {
         Self::from_classifier(Arc::new(DirectClassifier::new(config)?), route)
     }
 
-    /// The judge face alone, for composite's own trigger and retained tier.
+    /// The judge face alone, for the classifier trigger and retained tier.
     pub(crate) fn custom_classifier(
         config: &CustomClassifierConfig,
         fail_open: bool,

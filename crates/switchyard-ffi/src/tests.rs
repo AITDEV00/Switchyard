@@ -120,20 +120,27 @@ fn translated(
     result.unwrap()
 }
 
-fn advisor_router() -> Box<SyRouter> {
+fn escalation_router() -> Box<SyRouter> {
     router(json!({
-        "type": "advisor", "executor_target": "capable", "advisor_target": "judge",
-        "gate_trigger": "pattern", "gate_trigger_pattern": "NEVER",
+        "type": "llm_classifier", "classifier_target": "judge",
+        "strong_target": "capable", "weak_target": "efficient",
+        "escalation": {"confirmations": 1},
     }))
 }
 
-fn advisor_input() -> Value {
-    json!({"request": {}, "models": {"efficient": ["capable"], "judge": ["judge"]}})
+fn escalation_input() -> Value {
+    json!({
+        "request": {},
+        "models": {
+            "efficient": ["efficient"], "capable": ["capable"], "judge": ["judge"],
+            "any": ["efficient", "capable"],
+        },
+    })
 }
 
-fn pending_advisor() -> (Box<SyRun>, u64) {
-    let router = advisor_router();
-    let run = run(&router, advisor_input());
+fn pending_escalation() -> (Box<SyRun>, u64) {
+    let router = escalation_router();
+    let run = run(&router, escalation_input());
     let call = next(&run);
     assert_eq!(call["type"], "call_model");
     (run, call["id"].as_u64().unwrap())
@@ -274,7 +281,7 @@ fn completed_runs_preserve_fallback_requests() {
 
 #[test]
 fn cancellation_completes_pending_read_and_rejects_replies() {
-    let (run, id) = pending_advisor();
+    let (run, id) = pending_escalation();
     let (sender, receiver) = mpsc::channel();
     next_async(&run, &sender).unwrap();
     assert_eq!(
@@ -294,7 +301,7 @@ fn cancellation_completes_pending_read_and_rejects_replies() {
 // A malformed reply must not consume its call ID.
 #[test]
 fn invalid_model_replies_preserve_pending_calls() {
-    let (run, id) = pending_advisor();
+    let (run, id) = pending_escalation();
     let error = unsafe {
         sy_run_respond(
             &*run,
@@ -306,6 +313,15 @@ fn invalid_model_replies_preserve_pending_calls() {
     check(unsafe { sy_run_respond(&*run, id, c"{\"response\":{}}".as_ptr()) });
     let error = unsafe { sy_run_respond(&*run, id, c"{\"response\":{}}".as_ptr()) };
     assert_eq!(error_message(error), "unknown call ID");
+    let judge = next(&run);
+    assert_eq!(judge["type"], "call_model");
+    check(unsafe {
+        sy_run_respond(
+            &*run,
+            judge["id"].as_u64().unwrap(),
+            c"{\"response\":{}}".as_ptr(),
+        )
+    });
     assert_eq!(next(&run)["type"], "done");
 }
 
@@ -446,7 +462,7 @@ fn translation_exports_return_owned_json() {
 fn pending_reads_yield_runtime_worker() {
     let thread_starts = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&thread_starts);
-    let mut router = advisor_router();
+    let mut router = escalation_router();
     Arc::get_mut(&mut router.engine).unwrap().runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -458,7 +474,7 @@ fn pending_reads_yield_runtime_worker() {
     let (sender, receiver) = mpsc::channel();
     let mut runs = Vec::new();
     for _ in 0..32 {
-        let run = run(&router, advisor_input());
+        let run = run(&router, escalation_input());
         next_async(&run, &sender).unwrap();
         assert_eq!(received_step(&receiver)["type"], "call_model");
         next_async(&run, &sender).unwrap();
@@ -549,9 +565,9 @@ fn free_waits_for_cancelled_callback_to_return() {
 // Runs may share call IDs without sharing replies or cancellation.
 #[test]
 fn async_runs_complete_independently() {
-    let router = advisor_router();
+    let router = escalation_router();
     let (sender, receiver) = mpsc::channel();
-    let runs: Vec<_> = (0..3).map(|_| run(&router, advisor_input())).collect();
+    let runs: Vec<_> = (0..3).map(|_| run(&router, escalation_input())).collect();
     let mut ids = Vec::new();
     for run in &runs {
         next_async(run, &sender).unwrap();
@@ -575,37 +591,20 @@ fn async_runs_complete_independently() {
         )
         .unwrap();
         check(unsafe { sy_run_respond(&*runs[index], ids[index], reply.as_ptr()) });
+        let judge = received_step(&receiver);
+        assert_eq!(judge["type"], "call_model");
+        let judge_reply = CString::new(json!({"response": {}}).to_string()).unwrap();
+        check(unsafe {
+            sy_run_respond(
+                &*runs[index],
+                judge["id"].as_u64().unwrap(),
+                judge_reply.as_ptr(),
+            )
+        });
+        next_async(&runs[index], &sender).unwrap();
         let done = received_step(&receiver);
         assert_eq!(done["type"], "done");
         assert_eq!(done["response"]["outputs"][0]["content"][0]["text"], text);
-    }
-}
-
-// Host fallback attribution uses target IDs, not provider model names.
-#[test]
-fn advisor_attributes_host_fallback() {
-    let router = advisor_router();
-    for served_model in [None, Some("fallback")] {
-        let input = json!({
-            "request": {}, "models": {"efficient": ["capable", "fallback"], "judge": ["judge"]},
-        });
-        let run = run(&router, input);
-        let call = next(&run);
-        assert_eq!(call["models"], json!(["capable", "fallback"]));
-        let mut reply = json!({
-            "response": switchyard_protocol::text_response(Some("provider-model".into()), "answer"),
-        });
-        if let Some(model) = served_model {
-            reply["served_model"] = json!(model);
-        }
-        let reply = CString::new(reply.to_string()).unwrap();
-        check(unsafe { sy_run_respond(&*run, call["id"].as_u64().unwrap(), reply.as_ptr()) });
-        let done = next(&run);
-        let expected = served_model.unwrap_or("capable");
-        assert_eq!(done["type"], "done");
-        assert_eq!(done["selected_model_ids"], json!([expected]));
-        assert_eq!(done["request"]["model"], expected);
-        assert_eq!(done["response"]["model"], "provider-model");
     }
 }
 
@@ -646,30 +645,6 @@ fn stage_holds_are_isolated_per_agent_and_cleared_with_the_session() {
         });
         let run = run(&router, input);
         assert_eq!(next(&run)["selected_model_ids"][0], expected, "{agent}");
-    }
-}
-
-// Child identity alone must not activate the delegated-work policy.
-#[test]
-fn delegated_work_uses_subagent_model_groups() {
-    let router = router(json!({
-        "type": "passthrough", "target": "capable",
-        "subagents": {"type": "passthrough", "target": "efficient"},
-    }));
-    for (metadata, expected) in [
-        (Value::Null, "capable"),
-        (json!({"is_subagent": true}), "capable"),
-        (
-            json!({"is_subagent": true, "is_delegated_work": true}),
-            "efficient",
-        ),
-    ] {
-        let input = json!({
-            "request": {}, "models": {"any": ["capable"]},
-            "subagent_models": {"any": ["efficient"]}, "metadata": metadata,
-        });
-        let run = run(&router, input);
-        assert_eq!(next(&run)["selected_model_ids"], json!([expected]));
     }
 }
 

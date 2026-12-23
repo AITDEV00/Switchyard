@@ -38,7 +38,6 @@ jobs:
               - "!.github/ISSUE_TEMPLATE/**"
               - "!.github/PULL_REQUEST_TEMPLATE.md"
               - "!.agents/skills/**/*.md"
-              - "!experimental/switchyard-desktop/**"
 
   # ruff is a hard gate — the codebase passes today, keep it that way.
   lint:
@@ -125,12 +124,8 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: cargo clippy (prefill-router)
-        run: cargo clippy -p switchyard-server --all-targets --features prefill-router --locked -- -D warnings
       - name: cargo test
         run: cargo test --workspace --locked
-      - name: cargo test (prefill-router)
-        run: cargo test -p switchyard-runner --features prefill-router --locked
 
   go:
     name: Go bindings
@@ -139,7 +134,7 @@ jobs:
     uses: ./.github/workflows/go-bindings.yml
 
   node:
-    name: TypeScript bindings and Pi example
+    name: TypeScript bindings
     needs: changes
     if: needs.changes.outputs.full_ci == 'true'
     runs-on: ubuntu-latest
@@ -151,7 +146,6 @@ jobs:
           cache: npm
           cache-dependency-path: |
             bindings/typescript/package-lock.json
-            examples/pi/package-lock.json
             examples/vscode/package-lock.json
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
@@ -161,9 +155,6 @@ jobs:
       - run: npm --prefix bindings/typescript run build
       - run: npm --prefix bindings/typescript run typecheck
       - run: npm --prefix bindings/typescript test
-      - run: npm --prefix examples/pi ci
-      - run: npm --prefix examples/pi run typecheck
-      - run: npm --prefix examples/pi test
       - run: npm --prefix examples/vscode ci --omit=dev
       - run: npm --prefix examples/vscode test
 

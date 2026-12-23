@@ -36,7 +36,6 @@ switchyard_rust/                  # Python facades over the PyO3 extension
 crates/
 ├── libsy/                         # Routing algorithms and driver
 ├── libsy-llm-client/              # Translated HTTP model calls
-├── prefill-router/                # Learned prefill routing (optional runner feature)
 ├── protocol/                      # Provider-neutral protocol types
 ├── switchyard-costs/              # Token prices and cost totals
 ├── switchyard-ffi/                # C interface for Go and WASM hosts

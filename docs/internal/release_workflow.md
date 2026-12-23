@@ -97,12 +97,11 @@ The same tag publishes these crates to crates.io in dependency order:
 3. `switchyard-translation`
 4. `switchyard-libsy`
 5. `switchyard-llm-client`
-6. `prefill-router`
-7. `switchyard-runner`
-8. `switchyard-server`
+6. `switchyard-runner`
+7. `switchyard-server`
 
 Add a repository Actions secret named `CARGO_REGISTRY_TOKEN` containing a crates.io API token that
-can publish all eight crates and create new crates. The job waits for each version to reach the
+can publish all seven crates and create new crates. The job waits for each version to reach the
 crates.io index before publishing its dependents. If publication stops partway through, use
 GitHub's **Re-run failed jobs** action so successful crate jobs are not repeated.
 

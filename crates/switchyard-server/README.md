@@ -84,12 +84,8 @@ upstream, and a route's `id` is the model clients send to select that algorithm.
 Each target references an entry under `llm_clients`. All configured clients use
 `TranslatingLlmClient`; supported formats are `openai_chat`, `openai_responses`, and
 `anthropic_messages`. Supported algorithms are `noop`, `random`, `passthrough`,
-`llm_classifier`, `stage_router`, [`auto`](../../docs/reference/toml_schema.md#auto),
-[`composite`](../../docs/routing_algorithms/composite_routing.md), and
-[`advisor`](../../docs/routing_algorithms/advisor_gate_routing.md).
-The optional `prefill-router` feature also enables
-the experimental `prefill_router`. See its
-[artifact requirements](../../docs/reference/toml_schema.md#prefill_router).
+`llm_classifier`, `stage_router`, `stage_cascade`, and
+[`auto`](../../docs/reference/toml_schema.md#auto).
 An `api_key_env` value names an environment variable. The TOML never contains the
 secret itself. If omitted, the client sends no authentication.
 A client can set `forward_auth = true` instead of `api_key_env` to send the
@@ -248,9 +244,8 @@ You need the route if you use Codex through Switchyard with "Approve for me" on
 in the Default or Read Only mode. This includes Codex logged in with ChatGPT.
 Full Access mode never asks for approval, so it never sends review requests.
 
-Add a route whose `id` is `codex-auto-review`. `examples/run_codex.sh` and
-`scripts/config/composite.toml` forward the review unchanged to Codex's own
-reviewer model on the ChatGPT backend:
+Add a route whose `id` is `codex-auto-review`. This route forwards the review
+unchanged to Codex's own reviewer model on the ChatGPT backend:
 
 ```toml
 [llm_clients.chatgpt_backend]
@@ -310,13 +305,6 @@ rule to `~/.codex/rules/default.rules`. See Codex's
 [Agent approvals & security](https://learn.chatgpt.com/docs/agent-approvals-security)
 page.
 
-The experimental desktop installer, `cargo desktop install`, which you run from
-`experimental/switchyard-desktop`, does not overwrite an existing
-`~/.switchyard/composite.toml`.
-If you installed Switchyard before this route was added, add the
-`[targets.reviewer]` and `[routes.codex_auto_review]` blocks to that file by
-hand, then restart the server.
-
 ## Endpoints
 
 | Method | Path | Purpose |
@@ -353,7 +341,7 @@ name to a compatible target, rewrite the upstream model ID, and use that target'
 nested request names the route in `model`. It executes required classifier or judge calls, then
 returns the selected target and ordered fallbacks with their model, format, base URL, and
 `extra_body`. It does not make a post-routing answer call. Routing-time calls still execute, and
-response-dependent algorithms such as escalation and advisor routing may produce an answer while
+response-dependent algorithms such as escalation routing may produce an answer while
 deciding. When they do, the endpoint includes the buffered answer as `response`, encoded in
 `input_format`; otherwise the field is omitted. When the algorithm attaches outcome metadata, the
 endpoint returns it as `metadata`, with the outcome ID, the algorithm name and the algorithm's

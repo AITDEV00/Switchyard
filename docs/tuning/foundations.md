@@ -33,7 +33,7 @@ curl -s localhost:4000/v1/stats | jq '.algorithm_stats.stage_router.routing_deci
   happens on chat-only traffic and on the first request of a session. The
   threshold and holds do not affect these turns. Add the
   [classifier fallback](../routing_algorithms/stage_router_routing.md#optional-llm-classifier-fallback),
-  or use Task or Composite routing, which judge the request itself.
+  or use Task routing, which judges the request itself.
 - **`.models` lists one entry.** Every sampled request went to one model. Check
   `capable_target` and `efficient_target` in the route. If they name the same
   target, fix them, then run the

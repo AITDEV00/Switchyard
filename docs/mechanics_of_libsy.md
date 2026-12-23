@@ -334,8 +334,7 @@ These are alternative ways to consume a response. The text-only loop omits tool
 and usage events; handle those chunks too when your application needs them.
 
 `outcome.state` lets supporting algorithms retain caller-managed state between
-turns. See [Composite sessions](routing_algorithms/composite_routing.md#sessions)
-for how this differs from a session ID.
+turns, which differs from a session ID.
 <a href="https://nvidia-nemo.github.io/Switchyard/rust/switchyard_libsy/struct.OutcomeMetadata.html"><code>OutcomeMetadata</code></a>
 identifies the run and algorithm and may include evidence for the decision.
 

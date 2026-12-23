@@ -27,7 +27,7 @@ pass counts, token totals, pricing rates, and source hashes.
 
 ## Configuration
 
-The [route configuration](routing-profiles/deepswe-v11-composite-astra-luna.toml)
+The [route configuration](../graveyard/benchmark/routing-profiles/deepswe-v11-composite-astra-luna.toml)
 expresses the measured settings using the current configuration schema. Merge it
 with deployment bindings for `astra` at medium effort, `luna` at max effort, and
 the `classifier` Decision target using Luna. Serving endpoints are deployment-specific.

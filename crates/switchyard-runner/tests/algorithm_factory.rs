@@ -3,9 +3,7 @@
 
 //! Public factory contracts for configured routes without provider clients.
 
-use std::sync::Arc;
-
-use switchyard_protocol::{Category, Metadata, ModelId, Request, text_request};
+use switchyard_protocol::{Category, ModelId};
 use switchyard_runner::{AlgorithmFactory, Runner};
 
 const MISSING_KEY: &str = "SWITCHYARD_FACTORY_TEST_KEY_THAT_IS_NOT_SET";
@@ -30,9 +28,6 @@ decision_client = "judge"
 id = "public/main"
 type = "passthrough"
 target = "fast"
-[routes.parent.subagents]
-type = "passthrough"
-target = "capable"
 [routes.classifier]
 id = "public/classify"
 type = "llm_classifier"
@@ -86,10 +81,10 @@ fn full_deployment_builds_without_provider_credentials() {
     let parent = configured["public/main"].target_models();
     assert_eq!(
         parent.keys().map(ModelId::as_str).collect::<Vec<_>>(),
-        ["capable", "fast"]
+        ["fast"]
     );
-    assert_eq!(parent[&ModelId::from("capable")].client, "answers");
-    assert_eq!(parent[&ModelId::from("capable")].id, "upstream/capable");
+    assert_eq!(parent[&ModelId::from("fast")].client, "answers");
+    assert_eq!(parent[&ModelId::from("fast")].id, "upstream/fast");
     let judged = configured["public/classify"].target_models();
     assert_eq!(judged[&ModelId::from("upstream/judge")].client, "judge");
     assert!(!judged.contains_key(&ModelId::from("judge")));
@@ -98,44 +93,6 @@ fn full_deployment_builds_without_provider_credentials() {
         .err()
         .expect("the native runner still requires configured credentials");
     assert!(error.to_string().contains(MISSING_KEY), "{error}");
-}
-
-#[tokio::test]
-async fn configured_parent_and_subagent_targets_stay_separate() {
-    let mut algorithms = AlgorithmFactory::from_toml(DEPLOYMENT)
-        .expect("deployment should parse")
-        .build()
-        .expect("algorithms should build");
-    let (algorithm, models) = algorithms.remove("public/main").expect("public route id");
-    assert_eq!(models.models_for(&Category::Any), [ModelId::from("fast")]);
-    assert_eq!(
-        models.subagent_models_for(&Category::Any),
-        [ModelId::from("capable")]
-    );
-    let models = Arc::new(models);
-    for (delegated, selected) in [(false, "fast"), (true, "capable")] {
-        let request = Request {
-            llm_request: text_request(Some("public/main".to_string()), "hello"),
-            metadata: delegated.then(|| Metadata {
-                session_id: Some("task".to_string()),
-                agent_id: Some("child".to_string()),
-                is_subagent: true,
-                is_delegated_work: true,
-                ..Metadata::default()
-            }),
-            ..Request::default()
-        };
-        let outcome = libsy::drive(
-            Arc::clone(&algorithm),
-            request,
-            Arc::clone(&models),
-            |_| async { panic!("passthrough must not dispatch provider calls") },
-        )
-        .await
-        .expect("configured route should resolve");
-        assert_eq!(outcome.selected_model_ids, [ModelId::from(selected)]);
-        assert!(outcome.response.is_none());
-    }
 }
 
 #[test]

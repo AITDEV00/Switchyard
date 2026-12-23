@@ -93,8 +93,7 @@ flowchart TB
 ```
 
 Both pickers support `capable_hold_turns` (default `2`) and
-`efficient_hold_turns` (default `0` on standalone routes; composite's
-capable-first policy defaults to `-1`). A positive value holds that tier for the
+`efficient_hold_turns` (default `0`). A positive value holds that tier for the
 specified number of requests after a switch, excluding the switch request.
 Held requests do not restart the counter. A finite capable hold also starts or
 restarts on a signal-driven capable decision. Active holds return the selected
@@ -249,7 +248,7 @@ required columns.
 | `efficient_target` | required | Efficient tier. |
 | `picker` | required | `efficient_first` or `capable_first` (experimental). Tier used when the signals are not confident. |
 | `confidence_threshold` | required | Corroboration a decisive pick needs, `0` to `1`. Alias `efficient_first_threshold`. |
-| `capable_first_threshold` | `0.0` | Used only after an outer `composite` classifier selects the capable tier. No effect on a standalone route. |
+| `capable_first_threshold` | `0.0` | Threshold used when a session's fall-open tier is capable. Normal picker selection uses `confidence_threshold`. |
 | `capable_system_prompt` | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | `3` | Trailing tool results the signals are computed over. |
@@ -275,12 +274,10 @@ required columns.
 | `classifier.response_format_type` | `json_schema` | `json_object` for providers without JSON Schema. |
 | `classifier.max_output_tokens` | `4096` | Token budget for the verdict. |
 | `classifier.judge_deadline_ms` | unset | Whole-consultation bound in milliseconds on the judge call, response drain included. On expiry the judge counts as failed and `classifier.fail_open` applies. Must be at least `1`. |
-| `subagents` | unset | Separate policy for delegated sub-agent work. |
 
-`classifier.response_schema`, `classifier.policy`, and any `classifier.mode`
-other than `capability` belong to
-[composite](composite_routing.md#custom-llm-classifier) routes and are rejected
-here. `classifier.mode = "capability"` is accepted and changes nothing.
+`classifier.response_schema` and `classifier.policy` are rejected here.
+Use an `llm_classifier` route with `mode = "custom"` for a custom judge.
+`classifier.mode` = `"capability"` is accepted and changes nothing.
 
 ### Minimal route
 
@@ -442,10 +439,6 @@ providers that only support JSON Object mode; Switchyard then adds the schema to
 the judge prompt and validates the returned object locally. The verdict schema
 and routing thresholds remain unchanged.
 
-The nested stage table in [Composite Routing](composite_routing.md) does not
-accept a `classifier` block. Its outer classifier supplies the tier used when
-the stage signals are ambiguous.
-
 Give the classifier its own LLM client or quota bucket where possible. Sharing
 one provider bucket with the efficient tier adds a request per classified turn
 and can cause sustained 429s at scale.
@@ -471,9 +464,13 @@ the `stage router override` log line carries it for overrides:
 | `capable_hold` | A hold or pin kept this turn on capable. Any switch to capable can start it; signal-driven capable decisions also start finite holds. |
 | `efficient_hold` | A configured hold or pin kept this turn on the efficient tier. |
 | `dimensions` | The signed score fell outside the ambiguous band and selected a tier. |
+| `no_signal` | The tool history had no signal that pointed to either tier. The turn continues to the classifier or picker default unless a hard request cue applies. |
 | `ambiguous` | The signed score stayed inside the band. This label never reaches `/v1/stats` or the logs: the turn continues to the classifier or the picker default, and that later source is recorded. |
 | `llm-classifier` | The signals were ambiguous and the classifier returned a usable verdict. |
+| `capacity_denied` | The selected capable tier could not serve the request's required capacity, so the route kept the efficient tier and recorded `capacity_denied`. |
 | `fall_open` | The signal scorer abstained and the classifier was absent or could not decide, so the picker default was used. |
+| `policy_observed` | A stage-cascade policy in `shadow` or `observe` mode recorded the proposed tier while serving the current tier. |
+| `switch_budget_denied` | A stage-cascade policy switch budget per agent or per session was exhausted, so the route kept the current tier. |
 
 ## When *not* to use stage-router
 

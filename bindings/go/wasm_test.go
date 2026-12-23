@@ -256,7 +256,7 @@ func TestWasmClosedInstanceIsReplaced(t *testing.T) {
 
 // A caller's expired context must not close an instance that other runs share.
 func TestWasmCancelledRunKeepsSharedInstance(t *testing.T) {
-	backend, err := newWasmBackendWithPoolSize(json.RawMessage(`{"algorithm":`+composite+`,"targets":{"weak":"weak-model","strong":"strong-model","judge":"judge-model"}}`), 1)
+	backend, err := newWasmBackendWithPoolSize(json.RawMessage(`{"algorithm":`+capability+`,"targets":{"weak":"weak-model","strong":"strong-model","judge":"judge-model"}}`), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestWasmTrapIncludesGuestPanicMessage(t *testing.T) {
 
 // Pending calls and same-session waiters yield without blocking other runs.
 func TestWasmNextWhileHostCallPending(t *testing.T) {
-	backend, err := newWasmBackendWithPoolSize(json.RawMessage(`{"algorithm":`+composite+`,"targets":{"weak":"weak-model","strong":"strong-model","judge":"judge-model"}}`), 1)
+	backend, err := newWasmBackendWithPoolSize(json.RawMessage(`{"algorithm":`+capability+`,"targets":{"weak":"weak-model","strong":"strong-model","judge":"judge-model"}}`), 1)
 	if err != nil {
 		t.Fatal(err)
 	}

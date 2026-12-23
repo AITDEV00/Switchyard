@@ -153,7 +153,6 @@ pub struct Route {
     targets: Arc<HashMap<ModelId, DecisionTarget>>,
     caller_auth: Option<CallerAuthKind>,
     capabilities: ModelCapabilities,
-    infra: Option<libsy::InfraPolicy>,
 }
 
 /// The selected model and untouched response produced by a route execution.
@@ -211,7 +210,6 @@ impl Route {
             targets: Arc::new(targets),
             caller_auth,
             capabilities,
-            infra: None,
         }
     }
 
@@ -334,42 +332,6 @@ impl Route {
         .map_err(RunnerError::from)
     }
 
-    pub(crate) fn with_infra(mut self, infra: Option<libsy::InfraPolicy>) -> Self {
-        self.infra = infra;
-        self
-    }
-
-    /// Apply the optional queue policy to a completed task decision.
-    ///
-    /// The host must hold its in-flight accounting lock through this call and the
-    /// increment for the selected model. Ordinary `decide` leaves task routing unchanged.
-    pub fn apply_infra(
-        &self,
-        outcome: &mut RoutingOutcome,
-        signals: &switchyard_protocol::InfraSignals,
-    ) -> Result<bool, RunnerError> {
-        match &self.infra {
-            Some(policy) => {
-                let lane = self.select_lane(&outcome.request)?;
-                if outcome.selected_model_ids.iter().any(|model| {
-                    !lane
-                        .models
-                        .models_for(&switchyard_protocol::Category::Any)
-                        .contains(model)
-                }) {
-                    return Err(LlmClientError::InvalidRequest {
-                        message: "target requirements changed after the routing decision".into(),
-                    }
-                    .into());
-                }
-                policy
-                    .apply(outcome, &lane.models, signals)
-                    .map_err(Into::into)
-            }
-            None => Ok(false),
-        }
-    }
-
     /// Routes with a host-owned client for routing-time LLM calls, such as judges.
     ///
     /// The host owns transport, credentials, and target request settings. Configured
@@ -418,7 +380,7 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use switchyard_protocol::{InfraSignals, Message, ModelInfraSignals, PoolLoad, Role};
+    use switchyard_protocol::{Message, Role};
 
     use super::*;
     use crate::{Runner, require_target_labels};
@@ -485,72 +447,6 @@ mod tests {
             .select_lane(&request("one", &["private"]))
             .expect("approved");
         assert!(Arc::ptr_eq(&approved, &route.standard));
-    }
-
-    #[test]
-    fn infra_rechecks_task_requirements_and_spills_only_to_approved_models() {
-        let algorithm = "type = 'llm_classifier'\nclassifier_target = 'judge'\n\
-            strong_target = 'capable'\nweak_target = 'fast'\nbase_threshold = 0.5";
-        let source = format!(
-            "{}\n[routes.test.infra]\nmax_signal_age_ms = 1000\n\
-             min_waiting_requests = 4\nmax_capable_inflight = 2\n",
-            config(algorithm).replace("scope = 'request'", "scope = 'task'")
-        );
-        let runner = Runner::from_toml(&source).expect("eligible queue policy");
-        let route = runner.route("route").expect("route");
-        let signals: InfraSignals = [
-            ("fast", 8),
-            ("capable", 0),
-            ("approved_fast", 8),
-            ("approved_capable", 0),
-        ]
-        .into_iter()
-        .map(|(model, waiting)| {
-            (
-                model.into(),
-                ModelInfraSignals {
-                    load: Some(PoolLoad {
-                        sampled_at: std::time::Instant::now(),
-                        min_waiting: waiting,
-                        max_waiting: waiting,
-                        running: 0,
-                    }),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
-
-        let mut stale = RoutingOutcome::route_to("fast".into(), vec![], request("task", &[]));
-        route
-            .select_lane(&request("task", &["private"]))
-            .expect("retain private");
-        route
-            .select_lane(&request("task", &["customer_data"]))
-            .expect("accumulate requirements");
-        let error = route
-            .apply_infra(&mut stale, &signals)
-            .expect_err("stale decision");
-        assert!(
-            error.to_string().contains("requirements changed"),
-            "{error}"
-        );
-
-        for (task, initial, expected) in [
-            ("other", "fast", "capable"),
-            ("task", "approved_fast", "approved_capable"),
-        ] {
-            let mut outcome = RoutingOutcome::route_to(initial.into(), vec![], request(task, &[]));
-            assert!(
-                route
-                    .apply_infra(&mut outcome, &signals)
-                    .expect("approved spillover")
-            );
-            assert_eq!(
-                outcome.selected_model_id().expect("selected model"),
-                expected
-            );
-        }
     }
 
     #[tokio::test]

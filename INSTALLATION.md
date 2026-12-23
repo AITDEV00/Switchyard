@@ -41,13 +41,9 @@ configuration reference.
 
 ## Experimental desktop app
 
-The desktop app, terminal app, and their installer live in
-`experimental/switchyard-desktop`. They are outside Switchyard release QA and
-have no support or compatibility guarantee. The installer also sets up the
-server as a user service and the Linux Codex service. It does not save API keys:
-the installed server starts only after you save them in the app's
-**Settings → Server keys**. See the
-[desktop installation guide](experimental/switchyard-desktop/INSTALLATION.md).
+The desktop app, terminal app, and installer were moved to the
+[graveyard](graveyard/experimental/switchyard-desktop/README.md). They are not
+part of the `adeo/auto` router.
 
 ## Rust Libraries
 
@@ -79,5 +75,4 @@ uv run pytest tests/ -v
 The `dev` dependency group contains testing and linting tools and is not exposed
 in the published wheel metadata.
 
-See the experimental [desktop and terminal quickstart](experimental/switchyard-desktop/README.md) for
-first-run setup, reviewed settings changes, usage, recovery, and safe uninstall.
+The desktop and terminal quickstart is kept in the [graveyard](graveyard/experimental/switchyard-desktop/README.md).

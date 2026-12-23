@@ -159,15 +159,6 @@ These histograms contain unitless values from 0 to 1. They are recorded when too
 signals reach the scorer, including when it defers to a classifier. They are not
 one sample per application request and are not split by route or session.
 
-Advisor Gate instruments use the prefix `switchyard.advisor_gate.`:
-
-| Suffix | Type | Labels | Meaning |
-|---|---|---|---|
-| `reviews` | Counter | `verdict`, `trigger` | Review outcomes and what triggered them. |
-| `consult_failures` | Counter | `reason` | Failed advisor consultations. |
-| `discarded_turns` | Counter | none | Executor turns discarded after a redo verdict. |
-| `discarded_tokens` | Counter | `kind` | Tokens in discarded turns; `kind` is `input`, `cached`, `cache_creation`, or `output`. |
-
 ## Limits
 
 ### Timing and streaming
@@ -183,7 +174,7 @@ Advisor Gate instruments use the prefix `switchyard.advisor_gate.`:
 Built-in evidence excludes prompts, responses, and raw errors. Custom evidence is
 checked for field names and types, not string contents or lengths. Client spans may
 include error descriptions and upstream addresses; algorithm logs may include content
-such as Advisor Gate's `reply_head`. Supplied session/correlation IDs are included.
+such as judge reply headers. Supplied session/correlation IDs are included.
 Review collected data before exporting it outside your deployment.
 
 Custom algorithms can record OTel instruments directly. Keep metric labels to
@@ -197,4 +188,4 @@ Debug spans and log events are not a stable field contract.
 - [Libsy spans, outcome projection, and metrics](../../crates/libsy/src/observability.rs)
 - [Client span fields](../../crates/libsy-llm-client/src/run.rs) and [stream/usage observation](../../crates/libsy-llm-client/src/observability.rs)
 - [Client metrics](../../crates/libsy-llm-client/src/metrics.rs)
-- [Stage Router metrics](../../crates/libsy/src/algorithms/util/stage.rs) and [Advisor Gate metrics](../../crates/libsy/src/algorithms/advisor_gate/telemetry.rs)
+- [Stage Router metrics](../../crates/libsy/src/algorithms/util/stage.rs)

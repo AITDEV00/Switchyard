@@ -14,11 +14,10 @@ Each strategy names its models by role. The TOML keys differ by route type:
 
 | Route `type` | Serves most turns | Takes the hard turns | Decides |
 |---|---|---|---|
-| `auto`, `stage_router`, `composite` | `efficient_target` | `capable_target` | Tool-result signals. `composite` adds a classifier. |
+| `auto`, `stage_router` | `efficient_target` | `capable_target` | Tool-result signals. |
 | `stage_router`, [plan/execute settings](stage_router_routing.md#plan-and-execute) | `efficient_target` serves after handoff. | `capable_target` serves while planning. | Stage uses tool results to select a tier, then holds efficient after a switch. |
 | `llm_classifier` (capability, escalation) | `weak_target` | `strong_target` | The judge at `classifier_target`. |
 | `llm_classifier` (custom) | Your target names | Your target names | The judge in `models.judge`. |
-| `advisor` | `executor_target` | `advisor_target` reviews. It does not serve turns. | The gate rules. |
 
 A role is not a property of a model. The same model can be the capable tier in
 one route and the efficient tier in another. See the
@@ -26,7 +25,7 @@ one route and the efficient tier in another. See the
 
 What each role needs:
 
-- **Capable, strong, or advisor.** Your best model on this workload. Every
+- **Capable or strong.** Your best model on this workload. Every
   escalation lands here. Routing cannot solve a task this model cannot solve.
 - **Efficient, weak, or executor.** Serves most turns. It must call the agent's
   tools correctly, follow the output format, hold the agent's context, and still

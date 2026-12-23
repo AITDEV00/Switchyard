@@ -40,7 +40,7 @@ Switchyard's routing algorithms select a model for each LLM request or step in
 an agent trajectory, balancing cost and performance. The NeMo Relay integration
 makes those algorithms available to coding agent harnesses supported by Relay.
 The integration is not tied to one routing algorithm. It supports passthrough,
-random, Stage, composite, advisor, and LLM classifier routes, including
+random, Stage, cascade, and LLM classifier routes, including
 capability, escalation, and custom modes.
 
 The plugin reports the selected and served models, fallback use, routing
@@ -296,10 +296,8 @@ them into exported metric attributes.
 
 These values come from request headers rather than Relay's active scope. Relay's
 [session and subagent headers](https://docs.nvidia.com/nemo/relay/nemo-relay-cli/basic-usage#runtime-mapping)
-can populate them for correlation. They do not by themselves mark a request as
-delegated work for Switchyard's
-[`subagents` router](../routing_algorithms/subagent_routing.md). For algorithms
-that keep per-session state, reuse a stable ID across turns. The plugin accepts
+can populate them for correlation. For algorithms that keep per-session state,
+reuse a stable ID across turns. The plugin accepts
 `x-nemo-relay-session-id`; `x-switchyard-session-id` overrides it. If neither
 provides a value, the Switchyard session ID remains unset.
 

@@ -36,18 +36,12 @@ quality, see [Examples](../tuning/examples.md).
 | [Auto](#auto) | `auto` | The Execution preset with fixed settings. |
 | [Task](llm_classifier_routing.md) | `llm_classifier`, `mode = "capability"` | A judge reads the task before the turn is served and picks the strong or weak model. |
 | [Execution](stage_router_routing.md) | `stage_router` | Tool results from the last few turns pick the capable or efficient model for each turn. |
-| [Composite](composite_routing.md) | `composite` | A judge picks the starting tier at each user turn. Execution runs the turns in between. |
 | [Plan/Execute](stage_router_routing.md#plan-and-execute) | `stage_router` with `picker = "capable_first"` | The capable model plans. Stage can switch to efficient based on tool results, then hold that tier for the rest of the session. |
 | [Escalation](escalation_router_routing.md) | `llm_classifier`, `mode = "escalation"` | The weak model serves until a judge reports the same failure on consecutive turns. Then the session latches to the strong model. |
 | [Custom](llm_classifier_routing.md#custom-multi-target-routing) | `llm_classifier`, `mode = "custom"` | Your own judge prompt and schema choose among any number of targets. |
-| [Advisor Gate](advisor_gate_routing.md) | `advisor` | One executor serves every turn. A stronger advisor reviews its plans and "done" claims. |
-| [Stage Review](stage_router_routing.md#stage_review) | `stage_review` | The stage router's tiers, plus a deep reviewer that checks the efficient tier's terminal turns and may replace them once. |
 | [Stage Cascade](../reference/toml_schema.md#stage_cascade) | `stage_cascade` | The stage router's tiers, plus a reasoner tier above capable that a tiered decision judge selects for genuinely reasoning-heavy turns. The selected tier answers; no review follows. |
-| [Verification-Gated](vgr_routing.md) | `vgr` | An efficient model drafts. Verified answers stay on the efficient tier, and everything else goes to the capable model. |
-| [Prefill](prefill_routing.md) | `prefill_router` | A classifier you train on the prompt's hidden states picks the target. Experimental: Switchyard supplies no checkpoint, exporter, or encoder assets. |
 | [Random](random_routing.md) | `random` | A fixed traffic split. |
 | [Fixed](#direct-model-routes) | `passthrough` | One target, no decision. |
-| [Sub-agent](subagent_routing.md) | `subagents` table | A separate policy for delegated sub-agent work on `passthrough`, `stage_router`, and `composite` routes. |
 
 ### Compare the strategies
 
@@ -58,27 +52,19 @@ quality, see [Examples](../tuning/examples.md).
 | `llm_classifier`, capability | A judge's view of the task | One judge call per request, user turn, or session | Per trigger | Optional. Needed to retain a verdict. | Strong target | [Terminal-Bench 2.1 results](../benchmarks.md#terminal-bench-21) for an LLM judge and for Jev as a decision judge. The LLM-judge config is not published; a [smoke-test config](../../benchmark/server-configs/tb-lite-llm-classifier-opus-kimi-gemini.toml) is checked in. | That config |
 | `llm_classifier`, escalation | A judge's view of the finished weak turn | One judge call per unlatched turn | Latches once. Reversible with de-escalation. | Required to latch. Without it, `confirmations = 1` escalates single turns only. | An unreadable verdict keeps the current tier. A failed judge call stops the request in the server. | [Terminal-Bench 2.1 results](../benchmarks.md#terminal-bench-21) with the [checked-in profile](../../benchmark/routing-profiles/tb21-escalation-opus-glm-deepseek.toml), and a [public report](https://www.langchain.com/blog/switchyard-agent-routing-benchmark) | That profile |
 | `llm_classifier`, custom | Your judge's verdict | One judge call per trigger | Per trigger | Optional. Needed to retain a verdict. | `default_target` | [tau2 profiles](../../benchmark/routing-profiles/tau2-telecom-custom-opus-qwen-balanced.toml) | That profile |
-| `composite` | A judge at each user turn, tool results in between | One judge call per user turn or session | Every request, with a per-user-turn default | Required, or `message_hash_fallback` | Last tier, else efficient | Not benchmarked | [Composite Routing](composite_routing.md#configuration) |
 | `stage_router`, plan/execute settings | Stage scores recent tool results. | Stage makes no classifier calls. | Stage holds efficient after a switch. | A stable ID is required from the first planning request to retain the hold. | Stage selects capable. | [GPT-6 benchmark results](../benchmarks.md#deepswe-v11). The [historical Plan/Execute results](../benchmarks.md#deepswe) used the removed implementation. | See [Plan/Execute with Stage](stage_router_routing.md#plan-and-execute). |
-| `advisor` | The executor's terminal turn | One advisor review per gated turn, up to `max_reviews` | Never. One executor serves. | Scopes the review budget | An unreadable verdict or a failed advisor call lets the buffered executor turn through (`fail_open`, default `true`). `fail_open = false` stops the request. | [DeepSWE results](../benchmarks.md#deepswe) with the [DeepSWE v1.1 profile](../../benchmark/routing-profiles/deepswe-v11-advisor-gate-luna-sol.toml) | That profile |
-| `stage_review` | Tool results, plus the reviewer's verdict on efficient terminal turns | Optional judge on ambiguous turns; one reviewer consult per gated turn, up to `max_reviews` | Every request, as `stage_router` | Scopes the review budget | Reviewer failures and unreadable verdicts release the buffered candidate (`review_fail_open`, default `true`), or stop the request | Not benchmarked | The [`stage_review` schema](../reference/toml_schema.md#stage_review) |
 | `stage_cascade` | Tool results, plus a tiered decision judge on ambiguous turns | One judge call per ambiguous turn | Every request, as `stage_router` | Optional. Keeps the capable hold. A judge-selected reasoner arms no hold. | Judge failures fall open to the picker default, as `stage_router` without a classifier | Not benchmarked | The [`stage_cascade` schema](../reference/toml_schema.md#stage_cascade) |
-| `vgr` | Evidence about an efficient candidate | Verifier and judge calls | Per final answer | See [the page](vgr_routing.md) | Capable tier | Not benchmarked. Planned for 0.4.0. | [`examples/vgr-local-servers.toml`](../../examples/vgr-local-servers.toml) |
-| `prefill_router` | Hidden states of the prompt | Encoder inference, no provider call | Every request | Not required | Checkpoint output | Experimental. No checkpoint is supplied. | [Schema example](../reference/toml_schema.md#prefill_router) |
 | `random` | Weights | None | Every request | Not required | Not applicable | Utility | [Random Routing](random_routing.md) |
 | `passthrough` | Nothing | None | Never | Not required | Not applicable | Utility | [Schema](../reference/toml_schema.md#passthrough) |
 | `noop` | Nothing | None | Never | Not required | Not applicable | Smoke test | [Schema](../reference/toml_schema.md#noop) |
 
-Every route streams the served model's reply. Four hold a turn back first.
-Escalation buffers the weak reply until the judge rules on it. `advisor` holds a
-gated turn until the review finishes. `stage_review` holds the efficient tier's
-terminal turns until its reviewer rules. `vgr` holds a local candidate until it is
-verified. Task judges before the turn is served, which adds the judge's latency
-to every judged request.
+Every route streams the served model's reply. Escalation buffers the weak reply
+until the judge rules on it. Task judges before the turn is served, which adds the
+judge's latency to every judged request.
 
 "Measured" links the [Benchmarks](../benchmarks.md) page, the checked-in
-profile, or the public report a result comes from. The `capable_first` picker
-and `prefill_router` are experimental. See
+profile, or the public report a result comes from. The `capable_first` picker is
+experimental. See
 [Model Selection](model_selection.md#measured-pairs) for the measured model
 pairs.
 
@@ -90,7 +76,7 @@ Each strategy page lists the cases it does not fit:
 These cases apply across strategies:
 
 - **Requests carry no session ID.** Escalation never latches, at any
-  `confirmations`. Composite cannot retain the tier. Task with `user_turn` or
+  `confirmations`. Task with `user_turn` or
   `new_session` judges every request. Plan/Execute and Execution retain no
   tier holds. Send `x-switchyard-session-id`, or use a strategy that decides
   from the request alone.
@@ -98,8 +84,7 @@ These cases apply across strategies:
   one.** Routing then only adds cost. Run the
   [inverted-pair check](model_selection.md#check-for-an-inverted-pair) first.
 - **Chat-only traffic on Auto or Execution.** With no tool results the signals
-  abstain and every turn lands on the efficient tier. Use Task or Composite,
-  which judge the request itself.
+  abstain and every turn lands on the efficient tier. Use Task, which judges the request itself.
 - **Responses continuations by ID.** A client that sends `previous_response_id`
   with new input, and no history, hides the tool calls that Execution and
   Plan/Execute read. See
@@ -117,12 +102,6 @@ These cases apply across strategies:
   twenty-one judge calls for one task. Use `user_turn` with a session ID, or
   Execution, which reads the tool results without a model call. See
   [When the judge runs](llm_classifier_routing.md#when-the-judge-runs).
-- **Sub-agent traffic without identity.** A `subagents` policy applies only when
-  the harness sends sub-agent identity. Otherwise delegated requests follow the
-  parent route. The server logs a warning for Claude Code versions known to lack
-  child identity; other harnesses give no log line. See
-  [Sub-Agent-Aware Routing](subagent_routing.md).
-
 ### Start here
 
 Three starting points. Each names a strategy, a file in this repository to copy,
@@ -138,11 +117,6 @@ and the one dial to move first.
    [escalation profile](../../benchmark/routing-profiles/tb21-escalation-opus-glm-deepseek.toml),
    send a session ID, and move `confirmations` as described in
    [Tuning options](escalation_router_routing.md#tuning-options).
-3. **One executor you want to keep, with a stronger model as a quality gate.**
-   Use the advisor gate. Copy the
-   [DeepSWE advisor profile](../../benchmark/routing-profiles/deepswe-v11-advisor-gate-luna-sol.toml)
-   and move `max_reviews` together with `gate_min_tool_results` as described in
-   [Tuning](advisor_gate_routing.md#tuning).
 
 For multi-turn support traffic with few tool results, the
 [tau2 custom-classifier profiles](../../benchmark/routing-profiles/tau2-telecom-custom-opus-qwen-balanced.toml)

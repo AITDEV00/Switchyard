@@ -31,18 +31,16 @@ Refer to the [embedding example](https://github.com/NVIDIA-NeMo/Switchyard/blob/
 
 ## Routing algorithms
 
-Start with Auto. Choose Task, Execution, or Composite when you need more control. These names describe routing choices.
+Start with Auto. Choose Task or Execution when you need more control. These names describe routing choices.
 
 | Choice | How it chooses |
 | --- | --- |
 | **[Auto](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/overview/#auto)** | Uses the current default: Execution (Stage), efficient-first, with a confidence threshold of 0.5 and no classifier call. |
 | **[Task](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/llm_classifier_routing/)** | A model judges whether the efficient model can handle the task. |
 | **[Execution](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/stage_router_routing/)** | Uses recent tool activity and outcome signals to choose a model as the agent runs. |
-| **[Composite](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/composite_routing/)** | Combines Task and Execution: a classifier sets the default model tier when execution signals are uncertain. |
 
-The [routing overview](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/overview/) lists all strategies, including the [Plan/Execute configuration for Stage](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/stage_router_routing/#plan-and-execute), [escalation](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/escalation_router_routing/), [advisor](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/advisor_gate_routing/), [sub-agent](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/subagent_routing/), and [random](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/random_routing/).
+The [routing overview](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/overview/) lists all strategies, including the [Plan/Execute configuration for Stage](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/stage_router_routing/#plan-and-execute), [escalation](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/escalation_router_routing/), and [random](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/random_routing/).
 
-[Prefill routing](https://nvidia-nemo.github.io/Switchyard/routing_algorithms/prefill_routing/) is designed for fast, efficient model selection using a model's prefill activations and a classifier trained on your own evaluation data.
 
 ## Evaluation and reference
 

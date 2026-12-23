@@ -69,7 +69,6 @@ attempts. The 18 execution errors count as failures.
 | Strategy | Tasks solved | Cost per run | Config |
 | --- | ---: | ---: | --- |
 | Plan/Execute (standalone, removed) | 60.8% | $180.51 | [Historical config](../benchmark/DEEPSWE_V11_QUALIFICATION.md#historical-planexecute-configuration) |
-| Advisor | 57.5% | $208.00 | [TOML](../benchmark/routing-profiles/deepswe-v11-advisor-gate-luna-sol.toml) |
 | Stage | 61.36% | $466.28 | [TOML](../benchmark/routing-profiles/deepswe-v11-stage-router-luna-sol.toml) |
 | Sol only | 62.8% | $720.95 | — |
 | Luna only | 52.2% | ≈$49 | — |

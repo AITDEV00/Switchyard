@@ -15,33 +15,35 @@ api_key_env = "SWITCHYARD_FACTORY_TEST_KEY_THAT_IS_NOT_SET"
 [targets]
 fast = { id = "upstream/fast", llm_client = "answers" }
 capable = { id = "upstream/capable", llm_client = "answers" }
+judge = { id = "upstream/judge", llm_client = "answers" }
 [decision_clients.judge]
 format = "openai_decisions"
 endpoint = "https://example.test/v1/decisions"
 api_key_env = "SWITCHYARD_FACTORY_TEST_KEY_THAT_IS_NOT_SET"
 timeout_ms = 2000
-[decision_targets.judge]
-id = "upstream/judge"
+[decision_targets.decision_judge]
+id = "upstream/decision-judge"
 decision_client = "judge"
 [routes.parent]
 id = "public/main"
-type = "passthrough"
-target = "fast"
-[routes.parent.subagents]
-type = "passthrough"
-target = "capable"
+type = "stage_router"
+capable_target = "capable"
+efficient_target = "fast"
+picker = "efficient_first"
+confidence_threshold = 0.5
 [routes.classifier]
 id = "public/classify"
+type = "llm_classifier"
+classifier_target = "decision_judge"
+strong_target = "capable"
+weak_target = "fast"
+[routes.escalation]
+id = "public/escalation"
 type = "llm_classifier"
 classifier_target = "judge"
 strong_target = "capable"
 weak_target = "fast"
-[routes.advisor]
-id = "public/advisor"
-type = "advisor"
-executor_target = "fast"
-advisor_target = "capable"
-gate_min_tool_results = 1
+escalation = { confirmations = 1 }
 `;
 const routes = AlgorithmFactory.fromToml(deployment).build();
 const request = { model: "public/main", messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }] };
@@ -59,7 +61,7 @@ function labelledDeployment(scope) {
     ["llm_judge", []], ["private_judge", ["private", "customer_data"]],
   ].map(([name, labels]) => `[targets.${name}]\nid = "upstream/${name}"\nllm_client = "answers"\nlabels = ${JSON.stringify(labels)}\n`).join("");
   const eligibility = [
-    ["parent", ""], ["classifier", 'judge = ["private_decision"]'],
+    ["parent", ""], ["classifier", 'decision_judge = ["private_decision"]'],
     ["llm", 'llm_judge = ["private_judge"]'],
   ].map(([name, judge]) => `
 [routes.${name}.eligibility]
@@ -93,22 +95,38 @@ async function collect(source) {
 }
 
 async function start(t) {
-  const run = routes["public/advisor"].runStream(request);
-  t.after(() => run.return());
-  const step = (await run.next()).value;
+  const real = routes["public/escalation"].runStream(request);
+  t.after(() => real.return());
+  const step = (await real.next()).value;
   assert.ok(step instanceof Step.CallModel);
+  let tail = Promise.resolve();
+  const run = {
+    next() {
+      const result = tail.then(async () => {
+        let next = await real.next();
+        while (next.value instanceof Step.CallModel) {
+          await next.value.call.respond(Promise.resolve(new LlmResponse.Agg(aggregate())));
+          next = await real.next();
+        }
+        return next;
+      });
+      tail = result.then(() => {}, () => {});
+      return result;
+    },
+    return() { return real.return(); },
+  };
   return { run, call: step.call };
 }
 
-test("factory returns logical targets, full outcomes, and header-driven subagent selection", async () => {
-  assert.deepEqual(Object.keys(routes), ["public/advisor", "public/classify", "public/main"]);
+test("factory returns logical targets and full outcomes", async () => {
+  assert.deepEqual(Object.keys(routes), ["public/classify", "public/escalation", "public/main"]);
   assert.ok(routes["public/main"] instanceof ConfiguredAlgorithm);
-  for (const [headers, expected] of [[undefined, "fast"], [{ "x-switchyard-is-subagent": "true" }, "capable"]]) {
+  for (const [headers, expected] of [[undefined, "fast"]]) {
     const steps = await collect(routes["public/main"].runStream(request, { headers }));
     assert.equal(steps.length, 1);
     assert.ok(steps[0] instanceof Step.Done);
     const outcome = steps[0].outcome;
-    assert.deepEqual(outcome.selected_model_ids, [expected]);
+    assert.deepEqual(outcome.selected_model_ids, [expected, "capable"]);
     assert.equal(outcome.request.model, expected);
     assert.deepEqual(outcome.request.messages, request.messages);
     assert.equal(outcome.fallback_request, null);
@@ -170,7 +188,7 @@ test("configured routes check labels before yielding and retain task requirement
     });
   }
   assert.equal("targetModels" in routes["public/main"], false);
-  await assert.rejects(configured["public/advisor"].runStream(request, { requiredLabels: [] }).next(), {
+  await assert.rejects(configured["public/escalation"].runStream(request, { requiredLabels: [] }).next(), {
     code: "ERR_INVALID_REQUEST",
   });
 });
@@ -211,12 +229,16 @@ test("configured routes yield approved LLM and Decision judges for the host", as
 
 test("decision calls accept async replies and failures", async (t) => {
   for (const fail of [false, true]) {
-    const run = routes["public/classify"].runStream(request);
+    const decisionRequest = {
+      ...request,
+      messages: [{ role: "user", content: [{ type: "text", text: fail ? "judge fails" : "judge responds" }] }],
+    };
+    const run = routes["public/classify"].runStream(decisionRequest);
     t.after(() => run.return());
     const step = (await run.next()).value;
     assert.ok(step instanceof Step.CallDecision);
-    assert.equal(step.call.model, "upstream/judge");
-    assert.equal(step.call.request.model, "upstream/judge");
+    assert.equal(step.call.model, "upstream/decision-judge");
+    assert.equal(step.call.request.model, "upstream/decision-judge");
     if (fail) await step.call.fail(new Error("judge unavailable"));
     else await step.call.respond(Promise.resolve(answer));
     await assert.rejects(step.call.respond(Promise.resolve(answer)), LibsyError);

@@ -59,11 +59,11 @@ mod tests {
         );
         state
             .extra
-            .insert("vgr_handoff_sent".to_string(), StateValue::Bool(true));
+            .insert("handoff_sent".to_string(), StateValue::Bool(true));
         let json = serde_json::json!({
             "capable_hold_turns": {"count": 2},
             "fall_open": {"string": "capable"},
-            "vgr_handoff_sent": {"bool": true},
+            "handoff_sent": {"bool": true},
         });
 
         let with_signals = State {

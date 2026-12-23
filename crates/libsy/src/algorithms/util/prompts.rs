@@ -131,13 +131,6 @@ pub(crate) fn append_note(request: &mut LlmRequest, note: &str) {
     });
 }
 
-/// Clears preserved bodies and the note count after other conversation edits.
-/// Subsequent encoding uses the edited request instead of replaying stale provider bodies.
-pub(crate) fn drop_exact_replay(request: &mut LlmRequest) {
-    request.preservation.requests.clear();
-    request.temporary_note_count = 0;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

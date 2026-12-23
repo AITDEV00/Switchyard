@@ -18,10 +18,7 @@ mod error;
 pub use error::{DriverError, LibsyError, Result};
 
 mod algorithms;
-pub use algorithms::advisor_gate::{AdvisorGate, AdvisorGateConfig, GateTrigger};
-pub use algorithms::composite::{CompositeJudgeConfig, CompositeRouter};
 pub use algorithms::fall_through::session_key as fall_through_session_key;
-pub use algorithms::infra::InfraPolicy;
 pub use algorithms::llm_class::{
     CapabilityJudgeConfig, CustomClassifierConfig, CustomClassifierPolicy, DEFAULT_UNMATCHED_STEPS,
     DecisionChoice, DecisionJudgeConfig, DirectClassifierConfig, LlmCapabilityConfig,
@@ -42,19 +39,13 @@ pub use algorithms::stage_cascade::shadow::{
     is_shadow_credential_header, shadow_proposal,
 };
 pub use algorithms::stage_cascade::{StageCascade, decision_id as stage_cascade_decision_id};
-pub use algorithms::stage_review::{StageReview, StageReviewConfig};
-pub use algorithms::subagent::{SubagentRouter, SubagentRouterConfig};
 pub use algorithms::util::affinity::{AffinityRouter, ClassifyTrigger};
 pub use algorithms::util::classifier_contract::{
     ClassifierContractConfig, ClassifierResponseFormat,
 };
 pub use algorithms::util::escalation::{DeescalationConfig, EscalationJudgeConfig};
 pub use algorithms::util::prompts::prepend_system_prompt;
-pub use algorithms::util::subagent::{SubagentGate, SubagentOverride};
 pub use algorithms::util::tool_signals::{DEFAULT_RECENT_WINDOW, ToolSemantics, ToolSignals};
-pub use algorithms::vgr::{
-    ACTIVE_APPROVAL, BreakerConfig, KillSwitch, ServingMode, Targets as VgrTargets, Vgr, VgrConfig,
-};
 
 // Stage-router scoring and tier selection — the shared signal-driven routing
 // core (scorer, picker, and the `StageClassifier`).

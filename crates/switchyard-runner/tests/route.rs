@@ -33,7 +33,6 @@ impl RoutedLlmClient for StubClient {
 fn plugin_route(client: Arc<dyn RoutedLlmClient>) -> Route {
     let spec = AlgorithmSpec::Passthrough {
         target: "semantic-target".to_string(),
-        subagents: None,
     };
     let targets = BTreeMap::from([(
         "semantic-target".to_string(),
@@ -64,7 +63,6 @@ fn runtime_model_builder_rejects_an_unknown_target() {
     // Embedding hosts do not get DeploymentConfig's target prevalidation.
     let spec = AlgorithmSpec::Passthrough {
         target: "missing".to_string(),
-        subagents: None,
     };
     let error = match spec.build_with_runtime_models("embedded", &BTreeMap::new()) {
         Ok(_) => panic!("unknown target should fail"),
@@ -163,38 +161,4 @@ async fn route_returns_stream_without_polling_it() {
         LlmResponse::Stream(_)
     ));
     assert_eq!(polls.load(Ordering::SeqCst), 0);
-}
-
-// Preserve checkpoint target order and explicit TOML overrides.
-#[test]
-fn prefill_router_config_preserves_target_order_and_overrides() {
-    let spec: AlgorithmSpec = toml::from_str(
-        r#"
-type = "prefill_router"
-targets = ["fast", "strong"]
-checkpoint = "/models/router.pt"
-device = "cuda:1"
-max_length = 4096
-batch_size = 8
-"#,
-    )
-    .expect("prefill router config should parse");
-
-    let AlgorithmSpec::PrefillRouter {
-        targets,
-        checkpoint,
-        device,
-        cache_dir,
-        max_length,
-        batch_size,
-    } = spec
-    else {
-        panic!("expected prefill router config");
-    };
-    assert_eq!(targets, ["fast", "strong"]);
-    assert_eq!(checkpoint.to_string_lossy(), "/models/router.pt");
-    assert_eq!(device.as_deref(), Some("cuda:1"));
-    assert_eq!(cache_dir, None);
-    assert_eq!(max_length, Some(4096));
-    assert_eq!(batch_size, Some(8));
 }

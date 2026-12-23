@@ -4,11 +4,8 @@
 [workspace]
 resolver = "3"
 members = [
-    "examples/claude",
-    "examples/dynamo-preproc",
     "crates/libsy",
     "crates/libsy-llm-client",
-    "crates/prefill-router",
     "crates/switchyard-py",
     "crates/switchyard-node",
     "crates/switchyard-ffi",
@@ -21,7 +18,6 @@ members = [
     "crates/switchyard-translation",
 ]
 
-exclude = ["experimental/switchyard-desktop"]
 
 [workspace.package]
 version = "0.4.0"
@@ -52,7 +48,6 @@ nemo-relay-plugin = "0.10.1"
 opentelemetry = { version = "0.32", default-features = false }
 opentelemetry_sdk = { version = "0.32", default-features = false }
 parking_lot = "0.12"
-prefill-router = { path = "crates/prefill-router", version = "0.4.0" }
 pyo3 = "0.28.3"
 rand = "0.10"
 regex = "1"

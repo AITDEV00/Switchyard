@@ -236,8 +236,9 @@ mod tests {
     fn rejects_forward_auth_on_routing_only_and_alternate_targets() {
         for route in [
             json!({
-                "id": "switchyard/default", "type": "advisor",
-                "executor_target": "default", "advisor_target": "forwarded"
+                "id": "switchyard/default", "type": "llm_classifier",
+                "classifier_target": "forwarded", "base_threshold": 0.5,
+                "strong_target": "default", "weak_target": "default"
             }),
             json!({
                 "id": "switchyard/default", "type": "random",

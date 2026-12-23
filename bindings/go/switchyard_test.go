@@ -18,9 +18,10 @@ import (
 )
 
 const stage = `"capable_target":"strong","efficient_target":"weak","confidence_threshold":0.5`
-const composite = `{"type":"composite","classifier":{"target":"judge","base_threshold":0.5,"classify_trigger":"user_turn","fail_open":false},"stage":{` + stage + `}}`
-const decision = `{"type":"composite","classifier":{"target":"judge","classify_trigger":"user_turn","fail_open":false,"decision":{"cutoff":0.5}},"stage":{` + stage + `}}`
+const capability = `{"type":"llm_classifier","classifier_target":"judge","strong_target":"strong","weak_target":"weak","base_threshold":0.5,"classify_trigger":"user_turn","fail_open":false}`
+const decision = `{"type":"llm_classifier","classifier_target":"judge","strong_target":"strong","weak_target":"weak","classify_trigger":"user_turn","fail_open":false,"decision":{"cutoff":0.5}}`
 const judgeAnswer = `{"model":"provider-model","outputs":[{"role":"assistant","content":[{"type":"text","text":"{\"crux\":\"bounded task\",\"primary_rule\":\"SUP-1\",\"capability_boundary\":\"supported\",\"p_solve\":0.9}"}],"stop_reason":"end_turn"}]}`
+const escalationJudgeAnswer = `{"model":"provider-model","outputs":[{"role":"assistant","content":[{"type":"text","text":"{\"escalate\":false,\"category\":\"none\",\"new_evidence\":false,\"reason\":\"progressing\"}"}],"stop_reason":"end_turn"}]}`
 
 func newRouter(t *testing.T, algorithm string) *Router {
 	t.Helper()
@@ -40,6 +41,12 @@ func input() Input {
 			"efficient": {"weak-model"}, "judge": {"judge-model"},
 		},
 	}
+}
+
+func inputWithText(text string) Input {
+	request := input()
+	request.Request = json.RawMessage(`{"messages":[{"role":"user","content":[{"type":"text","text":"` + text + `"}]}]}`)
+	return request
 }
 
 // Completed outcomes retain fallback requests while absent requests remain optional.
@@ -165,11 +172,11 @@ func TestSelectionAndTranslation(t *testing.T) {
 }
 
 // Both judge protocols use Go's client; missing clients and host failures remain errors.
-func TestCompositeHostCalls(t *testing.T) {
+func TestClassifierHostCalls(t *testing.T) {
 	for _, tc := range []struct {
 		name, algorithm, kind, selected, response, invalidResponse string
 	}{
-		{"model", composite, "call_model", "weak-model", judgeAnswer, `{"outputs":"wrong"}`},
+		{"model", capability, "call_model", "weak-model", judgeAnswer, `{"outputs":"wrong"}`},
 		{"decision", decision, "call_decision", "strong-model", `{"answers":{"route":{"value":{"type":"choice","data":{"selected":"capable","probabilities":{"capable":0.9,"efficient":0.1}}}}}}`, `{"answers":"wrong"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -189,16 +196,16 @@ func TestCompositeHostCalls(t *testing.T) {
 			if err != nil || calls != 1 || len(outcome.SelectedModelIDs) == 0 || outcome.SelectedModelIDs[0] != tc.selected {
 				t.Fatalf("calls=%d outcome=%+v err=%v", calls, outcome, err)
 			}
-			if _, err := router.Route(context.Background(), input(), nil); err == nil {
+			if _, err := router.Route(context.Background(), inputWithText("missing host client"), nil); err == nil {
 				t.Fatal("missing host client succeeded")
 			}
-			_, err = router.Route(context.Background(), input(), func(context.Context, Work) (Reply, error) {
+			_, err = router.Route(context.Background(), inputWithText("host unavailable"), func(context.Context, Work) (Reply, error) {
 				return Reply{}, errors.New("host unavailable")
 			})
 			if err == nil || !strings.Contains(err.Error(), "host unavailable") {
 				t.Fatalf("host failure returned %v", err)
 			}
-			_, err = router.Route(context.Background(), input(), func(context.Context, Work) (Reply, error) {
+			_, err = router.Route(context.Background(), inputWithText("invalid host response"), func(context.Context, Work) (Reply, error) {
 				return Reply{Response: json.RawMessage(tc.invalidResponse)}, nil
 			})
 			if err == nil {
@@ -210,14 +217,14 @@ func TestCompositeHostCalls(t *testing.T) {
 
 // Host failures remain subject to the algorithm's configured recovery policy.
 func TestHostFailureUsesAlgorithmPolicy(t *testing.T) {
-	for _, algorithm := range []string{composite, decision} {
+	for _, algorithm := range []string{capability, decision} {
 		router := newRouter(t, strings.Replace(algorithm, `"fail_open":false`, `"fail_open":true`, 1))
 		calls := 0
 		outcome, err := router.Route(context.Background(), input(), func(context.Context, Work) (Reply, error) {
 			calls++
 			return Reply{}, errors.New("judge unavailable")
 		})
-		if err != nil || calls != 1 || !slices.Equal(outcome.SelectedModelIDs, []string{"weak-model", "strong-model"}) {
+		if err != nil || calls != 1 || !slices.Equal(outcome.SelectedModelIDs, []string{"strong-model", "weak-model"}) {
 			t.Fatalf("calls=%d outcome=%+v err=%v", calls, outcome, err)
 		}
 	}
@@ -231,7 +238,7 @@ func TestHostAbortStopsRouting(t *testing.T) {
 	errBudget := errors.New("budget exhausted")
 	refused := &fs.PathError{Op: "route", Path: "judge", Err: errBudget}
 	original := fmt.Errorf("judge call refused: %w", refused)
-	for _, algorithm := range []string{composite, decision} {
+	for _, algorithm := range []string{capability, decision} {
 		router := newRouter(t, strings.Replace(algorithm, `"fail_open":false`, `"fail_open":true`, 1))
 		calls := 0
 		var hostCtx context.Context
@@ -252,7 +259,7 @@ func TestHostAbortStopsRouting(t *testing.T) {
 
 // Cancellation releases routing work even if a host ignores its context and replies later.
 func TestCancellationAndLateHostReply(t *testing.T) {
-	router := newRouter(t, composite)
+	router := newRouter(t, capability)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	started, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -364,32 +371,16 @@ func TestConcurrentRoutesAndClose(t *testing.T) {
 
 // Served-target attribution and agent/session metadata survive the bridge.
 func TestReplyAttributionAndMetadata(t *testing.T) {
-	router := newRouter(t, `{"type":"advisor","executor_target":"strong","advisor_target":"judge","gate_trigger":"pattern","gate_trigger_pattern":"NEVER"}`)
+	router := newRouter(t, `{"type":"llm_classifier","classifier_target":"judge","strong_target":"strong","weak_target":"weak","escalation":{"confirmations":1}}`)
 	request := input()
-	request.Models["efficient"] = []string{"strong-model", "weak-model"}
 	outcome, err := router.Route(context.Background(), request, func(_ context.Context, work Work) (Reply, error) {
-		if len(work.Models) != 2 {
-			return Reply{}, fmt.Errorf("missing fallback: %+v", work)
+		if slices.Contains(work.Models, "judge-model") {
+			return Reply{Response: json.RawMessage(escalationJudgeAnswer)}, nil
 		}
 		return Reply{Response: json.RawMessage(judgeAnswer), ServedModel: "weak-model"}, nil
 	})
 	if err != nil || len(outcome.SelectedModelIDs) != 1 || outcome.SelectedModelIDs[0] != "weak-model" || outcome.Response == nil {
 		t.Fatalf("outcome=%+v err=%v", outcome, err)
-	}
-	delegated := newRouter(t, `{"type":"passthrough","target":"strong","subagents":{"type":"passthrough","target":"weak"}}`)
-	for _, child := range []bool{false, true} {
-		request := input()
-		request.Models = map[string][]string{"any": {"strong-model"}}
-		request.SubagentModels = map[string][]string{"any": {"weak-model"}}
-		request.Metadata = &RequestMetadata{SessionID: "session", AgentID: "child", IsSubagent: true, IsDelegatedWork: child}
-		expected := "strong-model"
-		if child {
-			expected = "weak-model"
-		}
-		outcome, err := delegated.Route(context.Background(), request, nil)
-		if err != nil || len(outcome.SelectedModelIDs) != 1 || outcome.SelectedModelIDs[0] != expected {
-			t.Fatalf("delegated=%v outcome=%+v err=%v", child, outcome, err)
-		}
 	}
 	request = input()
 	request.SubagentModels = map[string][]string{}
@@ -403,9 +394,6 @@ func TestReplyAttributionAndMetadata(t *testing.T) {
 	}
 	if err := json.Unmarshal(encoded, &envelope); err != nil || envelope.SubagentModels == nil || len(envelope.SubagentModels) != 0 {
 		t.Fatalf("explicit empty child pool was lost: %s err=%v", encoded, err)
-	}
-	if _, err := delegated.Route(context.Background(), request, nil); err == nil {
-		t.Fatal("empty child pool selected a parent model")
 	}
 	// Both agents need active holds so a final request tests cleanup of the sibling's hold.
 	plan := newRouter(t, `{"type":"stage_router","capable_target":"strong","efficient_target":"weak","picker":"capable_first","confidence_threshold":0,"efficient_hold_turns":-1}`)

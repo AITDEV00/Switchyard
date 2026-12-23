@@ -151,14 +151,14 @@ pub struct LlmFallback {
 }
 
 /// How a stage router scores turns, and what it hands the model it picks.
-/// Cloned by compositions that wrap the cascade (`CompositeRouter`, `stage_review`).
+/// Cloned by wrappers built on the stage cascade.
 #[derive(Clone, Debug)]
 pub struct StageRouterConfig {
     /// Tier a turn falls open to when the scorer is not confident.
     pub mode: PickerMode,
     /// How much corroboration a decisive pick needs, in `[0.0, 1.0]`.
     pub confidence_threshold: f64,
-    /// Threshold after an outer classifier selects capable-first. Defaults to `0.0`.
+    /// Threshold used when a session's fall-open tier is capable. Defaults to `0.0`.
     pub capable_first_threshold: f64,
     /// Trailing tool results the signals are computed over. `None` uses
     /// [`DEFAULT_RECENT_WINDOW`].
@@ -170,8 +170,8 @@ pub struct StageRouterConfig {
     /// Requests to keep on capable after an escalation. `0` disables the hold;
     /// `-1` pins after switching to this tier.
     pub capable_hold_turns: i64,
-    /// Requests to keep on efficient after a switch. `None` defaults to `-1`
-    /// under composite's capable-first policy, otherwise `0`. `Some(0)` disables
+    /// Requests to keep on efficient after a switch. `None` defaults to `0`.
+    /// `Some(0)` disables
     /// the hold; `Some(-1)` pins until the session state is cleared.
     pub efficient_hold_turns: Option<i64>,
     /// Note handed to the model on a signal-driven escalation, and on a
@@ -270,7 +270,7 @@ pub(crate) fn build_stage_route(
         return Err(LibsyError::AlgorithmError {
             message: "classify_trigger and message_hash_fallback have no effect on the \
                           stage fallback judge, which runs on every ambiguous turn. Remove \
-                          them, or use a composite route to judge once per user turn"
+                          them, or use an llm_classifier route with classify_trigger to judge once per user turn"
                 .to_string(),
         });
     }

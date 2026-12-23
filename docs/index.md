@@ -20,7 +20,7 @@ try routing with your own models. It demonstrates libsy, protocol conversion, an
 configured execution. It is for local demos and personal use, not a supported
 production deployment or a service to scale.
 
-Use it with [Claude Code or Codex](recipes/single_provider_coding_agents.md),
+Use it with [Claude Code or Codex](graveyard/examples/claude/README.md),
 [pi](integrations/pi.md), or [Oh My Pi](integrations/oh_my_pi.md).
 
 ## Explore
@@ -43,6 +43,5 @@ Use it with [Claude Code or Codex](recipes/single_provider_coding_agents.md),
 - <a href="rust/switchyard_llm_client/"><code>switchyard-llm-client</code> API</a>: optional HTTP clients and execution helpers
 - <a href="rust/switchyard_runner/"><code>switchyard-runner</code> API</a>: configured route construction and execution
 - [`switchyard-nemo-relay-plugin`](../crates/switchyard-nemo-relay-plugin/README.md): native plugin build and configuration
-- [Dynamo / agentgateway](../examples/dynamo-preproc/README.md): Switchyard PreProc integration example
 - [Component responsibilities](reference/rust_api.md#crate-boundary): choose the crates your integration needs
 - [Demo server CLI](cli_reference.md): local server commands and options

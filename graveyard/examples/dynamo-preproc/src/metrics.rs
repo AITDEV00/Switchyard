@@ -180,11 +180,10 @@ impl Metrics {
 
     pub fn track(
         &self,
-        route: &Route,
+        _route: &Route,
         outcome: &mut switchyard_runner::RoutingOutcome,
     ) -> anyhow::Result<InFlight> {
         let mut signals = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        route.apply_infra(outcome, &signals)?;
         let model = outcome.selected_model_id()?.clone();
         signals.entry(model.clone()).or_default().local_inflight += 1;
         Ok(InFlight {

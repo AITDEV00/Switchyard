@@ -50,7 +50,6 @@ route reaches no upstream. A file without a `[targets]` table is rejected with
 |---|:---:|---|---|
 | `format` | Yes | — | `openai_chat`, `openai_responses`, or `anthropic_messages`. |
 | `base_url` | Yes | — | Upstream base URL. |
-| `context_discovery` | No | unset | Set to `"llama_cpp"` to enable `/props` context discovery for VGR efficient targets. Disabled when unset. An explicit route `context_window` takes precedence. |
 | `api_key_env` | No | unset | Name of the environment variable holding the key. Omit to send no authentication. |
 | `forward_auth` | No | `false` | Forward the caller's provider credential and application headers. A route's forwarding clients must use one credential family unless they all use the same scheme, host, and port, such as one LLM gateway. |
 | `extra_headers` | No | `{}` | Custom HTTP headers sent to the model server. Set credentials with `api_key_env` or `forward_auth`; the server rejects headers owned by the selected auth mode. Header names are case-insensitive. Configured values replace caller values for the same name. |
@@ -107,7 +106,7 @@ When retries are exhausted, Switchyard returns the upstream error with its
 With `fallback_on_rate_limit = false`, HTTP 429 does not start cooldown, so later
 requests can receive the upstream response too. Retry budgets and deadlines still
 apply. Other errors keep their existing fallback and cooldown behavior. This option
-controls completion candidates; judge and advisor error recovery is unchanged.
+controls completion candidates; judge error recovery is unchanged.
 
 `timeout_ms` applies separately to every call through the client, including judge
 verdicts and answers. To give a judge a short deadline without limiting the
@@ -119,10 +118,10 @@ server sends a framed error and ends the stream without a success marker.
 The Rust runner collects streams used during routing before the algorithm
 continues, preserving provider events for replay. After the configured retries,
 an HTTP client failure stops routing unless the call enables recovery.
-Capability classifiers, direct classifiers, and advisor gates default to
+Capability classifiers and direct classifiers default to
 `fail_open = true`. A capability classifier routes to the capable tier on judge
 failures, including deadlines. A direct classifier routes to its
-`default_target`. An advisor returns the buffered executor turn when its consult
+`default_target`. An escalation classifier returns the buffered efficient turn when its consult
 fails.
 Set `fail_open = false` to stop the request on these failures.
 Answer calls keep their usual error behavior.
@@ -221,12 +220,12 @@ target still contribute to model totals.
 
 Each selected or fallback target is prepared from the routed request independently. A prompt
 configured for one target is therefore not carried into another target's fallback request.
-Judge-only, classifier-only, and reviewer-only targets are not completion destinations and do not
+Judge-only and classifier-only targets are not completion destinations and do not
 receive this prompt.
 
-Escalation's weak target and Advisor's executor produce a candidate response while routing, so
-their target prompt is applied to that call. A prompted target in either role cannot also be that
-route's judge or reviewer; Switchyard rejects that configuration when it loads.
+Escalation's weak target produces a candidate response while routing, so its
+target prompt is applied to that call. A prompted weak target cannot also be that
+route's judge; Switchyard rejects that configuration when it loads.
 Token-count requests do not apply target system prompts.
 
 ## `[decision_clients.<name>]`
@@ -271,25 +270,6 @@ Every route takes the common keys below, plus the keys for its type.
 | `reasoning` | No | unset | When `false`, the server rejects reasoning controls with HTTP 400 before dispatch. Explicit `true` and unset values do not restrict requests. The server does not include this declaration in `GET /v1/models`. |
 | `vision` | No | unset | Image-input support advertised in `GET /v1/models` under `data[].capabilities.vision`. When `false`, the server rejects images with HTTP 400 before dispatch, including images in tool results. Unset values appear as `null`. Explicit `true` and unset values do not restrict requests. Declare `true` only when every target the route can select accepts images. |
 
-### Optional infrastructure check
-
-A capability `llm_classifier` route without escalation may include `[routes.<name>.infra]`. Both tiers must have one model; each model may have
-multiple workers. A host applies the policy explicitly with `Route::apply_infra`
-after `Route::decide`, using periodically collected model-pool metrics and local in-flight
-counts. Plain `decide` and `execute` retain task routing. Sub-agent routing is unchanged.
-
-```toml
-[routes.example.infra]
-max_signal_age_ms = 3000
-min_waiting_requests = 4
-max_capable_inflight = 2
-```
-
-All keys are required. Limits must be positive. Missing or stale observations retain
-the task decision. See the
-[Dynamo PreProc example](../../examples/dynamo-preproc/README.md#task-classification-and-queue-based-routing)
-for collection and capacity safeguards.
-
 ### `noop`
 
 Returns a buffered assistant response containing `OK` without calling an
@@ -310,13 +290,11 @@ type = "noop"
 
 ### `passthrough`
 
-Sends parent requests to one target. It can also route delegated sub-agent work;
-see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
+Sends parent requests to one target.
 
 | Key | Required | Meaning |
 |---|:---:|---|
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
-| `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
 
 ### `random`
 
@@ -328,45 +306,6 @@ Splits traffic across targets. See
 | `targets` | Yes | — | Target names to choose from. |
 | `weights` | No | equal | Finite, non-negative relative weights in `targets` order, with at least one positive value. Invalid weights are rejected at load time. |
 | `seed` | No | unset | Reproduces the selection sequence. |
-
-### `plan_execute`
-
-This route type has been removed. Use `stage_router` with
-`picker = "capable_first"`, `confidence_threshold = 0.0`,
-`capable_hold_turns = 0`, `efficient_hold_turns = -1`, and a
-`capable_system_prompt`. See the recipe in
-[Plan/Execute with Stage](../routing_algorithms/stage_router_routing.md#plan-and-execute).
-
-### `prefill_router`
-
-!!! warning "Experimental in v0.3.0"
-
-    Switchyard v0.3.0 does not provide or support a router checkpoint, an
-    exporter, or compatible encoder assets. You must obtain or train a compatible
-    checkpoint and obtain its encoder and tokenizer yourself. There is no
-    supported end-to-end checkpoint export and compatibility contract.
-    The example below shows configuration syntax, not a ready-to-run deployment.
-
-Routes the latest non-empty user message with a checkpoint-backed prefill classifier. Build
-`switchyard-server` with `--features prefill-router` and make the prefill router's Python
-dependencies available in the active virtual environment.
-
-| Key | Required | Default | Meaning |
-|---|:---:|---|---|
-| `targets` | Yes | — | Target names in the exact order expected by the checkpoint outputs. |
-| `checkpoint` | Yes | — | Path to the tensor-only router checkpoint. Relative paths use the server's working directory. |
-| `device` | No | auto | PyTorch device used for encoder inference, such as `cpu`, `cuda`, or `cuda:0`. |
-| `cache_dir` | No | unset | Directory where Hugging Face caches the downloaded encoder and tokenizer. |
-| `max_length` | No | `2048` | Maximum tokenized encoder input length; longer prompts are truncated. |
-| `batch_size` | No | `32` | Maximum prompts per encoder forward pass. |
-
-```toml
-[routes.prefill]
-id = "switchyard/prefill"
-type = "prefill_router"
-targets = ["fast", "strong"]
-checkpoint = "/models/router.pt"
-```
 
 ### `llm_classifier`
 
@@ -475,7 +414,7 @@ the signals work and for tuning.
 | `efficient_target` | Yes | — | Efficient tier. |
 | `picker` | Yes | — | `efficient_first`, or `capable_first` (experimental, unbenchmarked). Tier used when the signals are not confident. |
 | `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. `efficient_first_threshold` is accepted as an alias. |
-| `capable_first_threshold` | No | `0.0` | Threshold used after an outer classifier selects the capable tier. Only a [composite](#composite) route sets that tier, so this key has no effect on a standalone `stage_router` route. |
+| `capable_first_threshold` | No | `0.0` | Threshold used when a session's fall-open tier is capable. Normal picker selection uses `confidence_threshold`. |
 | `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
 | `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. |
 | `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
@@ -488,7 +427,6 @@ the signals work and for tuning.
 | `tool_semantics.new` | No | `[]` | Exact ASCII case-insensitive domain tool names that demonstrate forward activity without favoring either tier. |
 | `handoff_notes` | No | unset | Table of notes appended to the forwarded request when the signals pick a tier. Keys below. |
 | `classifier` | No | unset | Table for the optional capability judge consulted on ambiguous turns. Keys below. |
-| `subagents` | No | unset | Nested `passthrough` or custom `llm_classifier` policy used only for delegated sub-agent work. See [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md). |
 
 #### `handoff_notes` keys
 
@@ -510,8 +448,8 @@ so it is consulted on every ambiguous turn and never retains a verdict.
 | `classifier.base_threshold` | For LLM judges | — | Lowest `p_solve` that still routes to the efficient tier. In `[0, 1]`. Omit with `classifier.decision`. |
 | `classifier.threshold_step` | No | `0.0` | Finite, non-negative amount added once for uncertain or unmatched verdicts and twice for unsupported verdicts. `base_threshold + 2 * threshold_step` must be at most `1`. |
 | `classifier.fail_open` | No | `true` | When `true`, judge client failures and deadlines let the turn fall open to the picker default and record fail-open evidence. When `false`, they stop the request. |
-| `classifier.decision` | No | defaults for a decision target | Decision model settings. A classifier target in `decision_targets` uses the defaults when this table is absent. It cannot be combined with `base_threshold`, `threshold_step`, `prompt`, `response_format_type`, or `max_output_tokens`; the load error is `decision cannot use LLM judge settings`. See [Decision model classifier](../routing_algorithms/composite_routing.md#decision-model-classifier). |
-| `classifier.classify_trigger` | No | `every_request` | Only the default is accepted here. The stage fallback judge runs on every ambiguous turn and retains no verdict, so `user_turn` and `new_session` are rejected at load. Use a [composite](#composite) route to judge once per user turn. |
+| `classifier.decision` | No | defaults for a decision target | Decision model settings. A classifier target in `decision_targets` uses the defaults when this table is absent. It cannot be combined with `base_threshold`, `threshold_step`, `prompt`, `response_format_type`, or `max_output_tokens`; the load error is `decision cannot use LLM judge settings`.  |
+| `classifier.classify_trigger` | No | `every_request` | Only the default is accepted here. The stage fallback judge runs on every ambiguous turn and retains no verdict, so `user_turn` and `new_session` are rejected at load. |
 | `classifier.message_hash_fallback` | No | `false` | Rejected at load on a `stage_router` route. The fallback judge retains nothing to key on. |
 | `classifier.recent_turn_window` | No | unset | LLM judges default to task messages. Decision judges default to 10 recent messages plus the opening task. An explicit value counts trailing messages, while the route window counts tool results. |
 | `classifier.prompt` | No | packaged prompt | Replaces the capability judge prompt. The verdict schema is unchanged. |
@@ -520,47 +458,8 @@ so it is consulted on every ambiguous turn and never retains a verdict.
 | `classifier.judge_deadline_ms` | No | unset | Bounds the whole judge consultation in milliseconds, the model call and the response drain included. On expiry the judge is treated as unavailable and the turn falls open to the picker default, or stops the request with `classifier.fail_open` = `false`. Must be at least `1`. Unset leaves the consultation unbounded. |
 
 `classifier.response_schema`, `classifier.policy`, and any `classifier.mode`
-other than `capability` are rejected on a `stage_router` route with
-`custom classifier settings require composite with mode = custom`.
-`classifier.mode = "capability"` is accepted and changes nothing. Use a
-[composite](#composite) route for a custom judge.
-
-### `stage_review`
-
-A `stage_router` whose efficient tier's terminal turns are shown to a deep
-reviewer before the caller sees them. The cascade, tiers, holds, and optional
-`classifier` behave exactly as in `stage_router`. The gate touches one narrow
-case: a terminal turn (no tool calls) routed to the efficient tier. That turn
-is buffered and shown to the reviewer with a bounded transcript. `APPROVE`
-replays the buffered candidate byte for byte. `NEEDS_DEEPER_REASONING` replaces
-it with one bounded reviewer synthesis; the revision is never re-reviewed.
-Capable-tier turns, tool-call turns, turns without a session ID, and sessions
-past `max_reviews` pass through untouched.
-
-| Key | Required | Default | Meaning |
-|---|:---:|---|---|
-| `capable_target` | Yes | — | Capable tier. |
-| `efficient_target` | Yes | — | Efficient tier. |
-| `picker` | Yes | — | Tier used when the signals are not confident. Same semantics as `stage_router`. |
-| `confidence_threshold` | Yes | — | Corroboration a decisive pick needs. In `[0, 1]`. |
-| `capable_first_threshold` | No | `0.0` | Same as `stage_router`; no effect on a standalone route. |
-| `capable_system_prompt` | No | unset | System prompt prepended for capable requests. |
-| `efficient_system_prompt` | No | unset | System prompt prepended for efficient requests. The gate serves the efficient candidate during routing, so this prompt reaches the candidate call. |
-| `recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
-| `compaction_override` | No | `true` | Same as `stage_router`. |
-| `capable_hold_turns` | No | `2` | Same as `stage_router`. |
-| `efficient_hold_turns` | No | `0` | Same as `stage_router`. |
-| `tool_semantics.*` | No | `[]` | Same as `stage_router`. |
-| `handoff_notes` | No | unset | Same as `stage_router`. |
-| `classifier` | No | unset | Same `stage_router` judge table. Consulted on ambiguous turns; never reads the reviewer. |
-| `reviewer_target` | Yes | — | Deep reviewer for the efficient tier's terminal turns. Not a routing destination; must not name a tier target. |
-| `reviewer_system_prompt` | No | packaged prompt | Replaces the built-in APPROVE/NEEDS_DEEPER_REASONING reviewer prompt. |
-| `max_reviews` | No | `1` | Deep reviews one session may spend. A spent budget is a pure passthrough. Must be at least `1`. |
-| `review_max_tokens` | No | `8192` | Cap on the reviewer's output tokens per consult and per revision. |
-| `review_temperature` | No | unset | Sampling temperature for the consult. Left off the request when unset. |
-| `review_transcript_max_chars` | No | `200000` | Character budget on the serialized transcript sent to the reviewer. Longer transcripts are trimmed from the middle. |
-| `review_fail_open` | No | `true` | When `true`, reviewer errors and unparseable verdicts release the buffered candidate. When `false`, they stop the request. |
-| `subagents` | No | unset | Same as `stage_router`. |
+other than `capability` are rejected on a `stage_router` route. Use an
+`llm_classifier` route with `mode = "custom"` for a custom judge.
 
 ### `stage_cascade`
 
@@ -597,7 +496,6 @@ turn.
 | `tool_semantics.*` | No | `[]` | Same as `stage_router`. |
 | `handoff_notes` | No | unset | Same as `stage_router`. |
 | `classifier` | Yes | — | Tiered decision judge. Its `decision` choices must be exactly `efficient`, `capable`, and `reasoner`, one per target, or the route refuses to load. `classifier.decision.cutoff` and `classifier.decision.apply_cutoff_to` are rejected: the judge selects a tier by the chosen option, so the binary cutoff has no meaning here. `instructions` defaults to a packaged prompt that reserves `reasoner` for genuinely reasoning-heavy turns. The rest of the `stage_router` judge table applies unchanged. |
-| `subagents` | No | unset | Same as `stage_router`. |
 | `policy` | No | unset | Versioned policy and bounded shadow settings. See [Stage-cascade policy and shadow](#stage-cascade-policy-and-shadow). |
 
 ### `stage_cascade_tiers`
@@ -641,7 +539,6 @@ whose choices name every configured tier, optionally plus `abstain` or
 | `tool_semantics.*` | No | `[]` | Same as `stage_router`. |
 | `classifier` | Yes | — | Decision judge for the tiers. `classifier.decision` is required and must be a decision judge; `cutoff` and `apply_cutoff_to` are rejected. Its choices must name every tier ID, optionally plus `abstain` or `insufficient_evidence`. Default choices are generated from the tier IDs and descriptions. |
 | `policy` | No | unset | Versioned policy and bounded shadow settings. See [Stage-cascade policy and shadow](#stage-cascade-policy-and-shadow). |
-| `subagents` | No | unset | Same as `stage_router`. |
 
 ### Stage-cascade policy and shadow
 
@@ -712,116 +609,6 @@ The [stage_router](#stage_router) table lists every key. See
 [Stage-Router Routing](../routing_algorithms/stage_router_routing.md) for
 tuning guidance and the [model selection guide](../routing_algorithms/model_selection.md)
 for choosing the two targets.
-
-### `composite`
-
-Composes other algorithms, letting one set another's
-configuration. Today a classifier selects the stage router's starting tier and
-confidence threshold. Tool signals still drive escalation and recovery. See
-[Composite Routing](../routing_algorithms/composite_routing.md).
-
-| Key | Required | Default | Meaning |
-|---|:---:|---|---|
-| `classifier.target` | Yes | — | Target the tier judge is called through. Not a routing destination. |
-| `classifier.base_threshold` | For LLM judges | unset | `p_solve` floor that still routes to the efficient tier. In `[0, 1]`. Omit with `classifier.decision`. |
-| `classifier.threshold_step` | No | `0.0` | Finite, non-negative amount added once for uncertain or unmatched verdicts and twice for unsupported verdicts. `base_threshold + 2 * threshold_step` must be at most `1`. |
-| `classifier.classify_trigger` | Yes | — | `user_turn` re-picks the tier whenever the user speaks, `new_session` picks once and holds it. `every_request` is rejected here: a judge call per tool step is the cost this route exists to avoid. |
-| `classifier.decision` | No | defaults for a decision target | Decision model settings. A classifier target in `decision_targets` uses the defaults when this table is absent. It cannot be combined with the LLM judge keys (`base_threshold`, `threshold_step`, `prompt`, `response_format_type`, `max_output_tokens`). |
-| `classifier.decision.cutoff` | No | `0.92` | Select capable when the `apply_cutoff_to` probability is above this value. In `[0, 1]`. |
-| `classifier.decision.instructions` | No | built in | Replaces the default question text. Keep the meaning of the choices. |
-| `classifier.decision.choices` | No | `capable`, `efficient` | Array of `{ id, description }` tables sent as the choice options. IDs must be unique. |
-| `classifier.decision.apply_cutoff_to` | No | `capable` | Choice ID whose probability is compared with `cutoff`. |
-| `classifier.fail_open` | No | `true` | On judge failure, retain the last classified tier or default to efficient. Set `false` to return the error. |
-| `classifier.message_hash_fallback` | No | `false` | Retains the tier by hashing the first user message, for clients that send no session ID. Works with either supported trigger. Conversations opening with the same text share a tier. |
-| `classifier.recent_turn_window` | No | unset | LLM judges default to task messages. Decision judges default to 10 recent messages plus the opening task. An explicit value sets the trailing message window. |
-| `classifier.prompt` | No | packaged prompt | Replaces the classifier judge prompt. The verdict schema is unchanged. |
-| `classifier.response_format_type` | No | `json_schema` | Structured-output mode for the judge. Use `json_object` when the provider does not support JSON Schema. Switchyard adds the schema to the prompt and validates the verdict locally. |
-| `classifier.max_output_tokens` | No | `4096` | Maximum completion tokens for the judge verdict. Must be at least `1`. |
-| `classifier.judge_deadline_ms` | No | unset | Bounds the whole judge consultation in milliseconds, the model call and the response drain included. On expiry, error handling follows `classifier.fail_open`. Must be at least `1`. Unset leaves the consultation unbounded. |
-| `stage.capable_target` | Yes | — | Capable tier. |
-| `stage.efficient_target` | Yes | — | Efficient tier. |
-| `stage.efficient_first_threshold` | No | `0.4` | Signal confidence required after an Efficient classification. In `[0, 1]`. Also accepts `confidence_threshold`. |
-| `stage.capable_first_threshold` | No | `0.0` | Signal confidence required after a Capable classification. In `[0, 1]`. |
-| `stage.recent_turn_window` | No | `3` | Trailing tool results the signals are computed over. |
-| `stage.compaction_override` | No | `true` | Same compaction override as `stage_router`. Can also be set per `efficient` or `capable` profile. |
-| `stage.capable_hold_turns` | No | CF: `0`, EF: `2` | Same capable hold as `stage_router`: `0` disables; `-1` pins after a switch. |
-| `stage.efficient_hold_turns` | No | CF: `-1`; EF: `0` | Defaults to pinning efficient after a switch when the classifier selected capable-first. Explicit `0` disables; positive values hold that many requests. |
-| `stage.tool_semantics.observe` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as observation. |
-| `stage.tool_semantics.mutate` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as mutation. |
-| `stage.tool_semantics.plan` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as planning. |
-| `stage.tool_semantics.new` | No | `[]` | Additional exact ASCII case-insensitive tool names that count as neutral forward activity. |
-| `stage.handoff_notes` | No | unset | Optional guidance appended to forwarded requests. Uses the same fields and behavior as [stage-router handoff notes](../routing_algorithms/stage_router_routing.md#optional-handoff-notes). |
-| `subagents` | No | unset | Nested policy used only for delegated sub-agent work. |
-
-The capable-first profile uses a planning prompt by default. Shared or profile
-`capable_system_prompt` overrides it. An empty string disables it.
-
-Optional `efficient` and `capable` tables provide independent stage
-settings and prompts. See [independent stage profiles](../routing_algorithms/composite_routing.md#independent-stage-profiles).
-
-For decision classifier configuration, see
-[Decision model classifier](../routing_algorithms/composite_routing.md#decision-model-classifier).
-The same decision settings are accepted by the optional `stage_router` classifier.
-
-The tier is retained per session. A deployment that sends no session ID needs
-`classifier.message_hash_fallback = true`, which keys on the first user message
-instead. The outer `[routes.<name>.classifier]` table is required. The nested
-`[routes.<name>.stage]` table accepts neither `picker` nor a second `classifier`.
-The outer classifier supplies the default tier. A turn the classifier cannot
-reach falls open to the efficient tier.
-
-### `advisor`
-
-Serves every client-visible turn from the executor and has a stronger advisor
-review terminal turns before the caller sees them: APPROVE releases the
-buffered turn, REDO discards it and sends the executor back to work with the
-advisor's plan. See
-[Advisor-Gate Routing](../routing_algorithms/advisor_gate_routing.md).
-
-| Key | Required | Default | Meaning |
-|---|:---:|---|---|
-| `executor_target` | Yes | — | Serves every client-visible turn. |
-| `advisor_target` | Yes | — | Reviews gated turns. Not a routing destination. |
-| `gate_trigger` | No | `no_tool_call` | What fires a review: `no_tool_call` or `pattern`. |
-| `gate_trigger_pattern` | No | unset | Regex (searched, not anchored) for the `pattern` trigger. That trigger requires a non-empty pattern; setting one under `no_tool_call` is rejected. |
-| `max_reviews` | No | `1` | Reviews allowed per session scope. Must be at least `1`. |
-| `gate_stall_turns` | No | `0` | Reviews one turn as a mid-task checkpoint once the conversation carries this many assistant turns. `0` disables. |
-| `gate_min_tool_results` | No | `0` | Tool results a conversation needs before a `no_tool_call` turn is reviewable. |
-| `advisor_max_tokens` | No | `2048` | Maximum output tokens per review. Must be at least `1`. |
-| `advisor_temperature` | No | unset | Sampling temperature for reviews. Omitted from the request when unset. |
-| `transcript_max_chars` | No | `200000` | Cap on the transcript sent to the advisor; longer transcripts are trimmed from the middle. Must be at least `256`. |
-| `fail_open` | No | `true` | Lets the gated turn through when the advisor fails, instead of returning an error. |
-| `reviewer_system_prompt` | No | packaged prompt | Replaces the APPROVE/REDO reviewer prompt. |
-| `redo_feedback_prefix` | No | packaged prompt | Replaces the text put in front of a REDO plan fed back to the executor. |
-
-### `vgr`
-
-Generates an efficient candidate and verifies it before serving a final answer.
-See [Verification-Gated Routing](../routing_algorithms/vgr_routing.md) for the
-verification policy, tool turns, handoff behavior, and serving modes.
-
-| Key | Required | Default | Meaning |
-|---|:---:|---|---|
-| `efficient_target` | Yes | — | Target that generates the candidate. |
-| `capable_target` | Yes | — | Target used when the candidate is not accepted. Must resolve to a different model ID from `efficient_target`. |
-| `judge_target` | No | `efficient_target` | Target used for efficient-tier verification. |
-| `capable_judge_target` | No | unset | Optional target for capable-tier confirmation. |
-| `mode` | No | `off` | `off` serves capable directly; `shadow` evaluates but serves capable; `evaluate` serves the policy decision for evaluation; `active` serves it in production. |
-| `active_approval` | In `active` mode | unset | Must be `"prospective-validation-and-canary-approved"`. |
-| `deadline_seconds` | No | `30` | Time budget for the efficient attempt and verification. Must be finite and greater than zero. |
-| `bounded_efficient` | No | `true` | Enforce the decision deadline and efficient turn budget. |
-| `task_typing` | No | `true` | Use a judge call to select the task's verification path. |
-| `breaker_threshold` | No | `5` | Efficient endpoint failures needed to open the circuit breaker. Must be at least `1`. |
-| `breaker_cooldown_seconds` | No | `30` | Wait before retrying an open efficient circuit. Must be finite and greater than zero. |
-| `confirmed_recovery_min_clean_tail` | No | unset | Clean trailing tool results needed to accept a recovered run with capable-judge confirmation. |
-| `agentic_handoff` | No | `false` | Tell the capable tier when it inherits unverified tool-using work. |
-| `compact_handoff` | No | `false` | Condense efficient-tier history at handoff. Requires `agentic_handoff = true`. Experimental and lossy. |
-| `efficient_turn_budget_seconds` | No | unset | Wall-clock budget for efficient work within one user turn, including tool execution. Must be finite and greater than zero. |
-| `latch_escalation` | No | `false` | Retain escalation across later user turns. In `shadow` mode, the hold ends at the next user turn. |
-| `efficient_supports_attachments` | No | `false` | Allow the efficient tier to attempt requests containing attachments. The model must support the input. |
-
-Start with the [route configuration](../routing_algorithms/vgr_routing.md#configure-a-route)
-or the [complete local-server example](../../examples/vgr-local-servers.toml).
 
 ## Validation Errors
 

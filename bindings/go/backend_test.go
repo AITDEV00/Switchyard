@@ -16,14 +16,14 @@ func testConfig(algorithm string) json.RawMessage {
 	return json.RawMessage(`{"algorithm":` + algorithm + `,"targets":{"weak":"weak-model","strong":"strong-model","judge":"judge-model"}}`)
 }
 
-// Message-key fallback retains a verdict, including children without an agent ID.
+// Message-key fallback retains a verdict for users and identified child agents.
 func TestMessageRetention(t *testing.T) {
-	algorithm := strings.Replace(composite, `"classify_trigger":"user_turn"`, `"classify_trigger":"new_session","message_hash_fallback":true`, 1)
+	algorithm := strings.Replace(capability, `"classify_trigger":"user_turn"`, `"classify_trigger":"new_session","message_hash_fallback":true`, 1)
 	for _, child := range []bool{false, true} {
 		router := newRouter(t, algorithm)
 		request := input()
 		if child {
-			request.Metadata = &RequestMetadata{SessionID: "parent", IsSubagent: true}
+			request.Metadata = &RequestMetadata{SessionID: "parent", AgentID: "child", IsSubagent: true}
 		}
 		calls := 0
 		for range 8 {
@@ -43,7 +43,7 @@ func TestMessageRetention(t *testing.T) {
 
 // A routing deadline must expire while its host call is still pending.
 func TestRoutingDeadline(t *testing.T) {
-	router := newRouter(t, `{"type":"vgr","efficient_target":"weak","capable_target":"strong","mode":"evaluate","deadline_seconds":0.02,"task_typing":false}`)
+	router := newRouter(t, `{"type":"llm_classifier","classifier_target":"judge","strong_target":"strong","weak_target":"weak","base_threshold":0.5,"fail_open":true,"judge_deadline_ms":20}`)
 	for range 4 {
 		t.Run("request", func(t *testing.T) {
 			t.Parallel()
@@ -86,7 +86,7 @@ func testRoutingDeadline(t *testing.T, router *Router) {
 
 // Waiting for a provider must leave the shared guest available to other requests.
 func TestConcurrentHostCalls(t *testing.T) {
-	router := newRouter(t, composite)
+	router := newRouter(t, capability)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	started := make(chan struct{}, 2)

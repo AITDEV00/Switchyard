@@ -5,8 +5,7 @@
 //!
 //! The extractor walks normalized messages, finds tool calls and results,
 //! reads explicit failure flags, matches text against an error table, and aggregates
-//! conversation-history metrics used by [`crate::StageRouter`] and the
-//! advisor gate's request-side guards.
+//! conversation-history metrics used by [`crate::StageRouter`].
 //!
 //! All logic is pure and deterministic — no I/O, no shared state.
 
@@ -455,9 +454,7 @@ pub struct SemanticActionSignals {
 /// Tool-execution signals extracted from a normalized [`Request`].
 ///
 /// A request-side processor stores these signals in [`State`](crate::State) for
-/// [`crate::StageRouter`] and its classifier to consume. The advisor gate's
-/// request-side guards read the conversation-shape counts directly via
-/// [`ToolSignals::from_request`].
+/// [`crate::StageRouter`] and its classifier to consume.
 #[derive(Clone, Debug, Default)]
 pub struct ToolSignals {
     /// Max severity across the recent window (last `recent_window` tool results):

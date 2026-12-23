@@ -9,7 +9,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Node.js composite routing bindings for Switchyard"
+description = "Node.js routing bindings for Switchyard"
 publish = false
 
 [lib]

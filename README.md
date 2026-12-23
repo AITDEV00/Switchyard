@@ -100,28 +100,26 @@ The standalone server is provided only for demos and local evaluation. It is not
 
 [Evaluate routing locally](docs/operations/local_evaluation.md) with the standalone server and your own model pool, then [verify routing is active](docs/operations/local_evaluation.md#verify-routing-is-active).
 
-The experimental [desktop and terminal quickstart](experimental/switchyard-desktop/README.md) covers
-local installation, coding-tool connections, sessions, usage, recovery, and uninstall.
+The experimental desktop app, terminal app, and installer were moved to the [graveyard](graveyard/experimental/switchyard-desktop/README.md).
 
 Agent-specific guides are available for [pi](docs/integrations/pi.md) and
 [Oh My Pi](docs/integrations/oh_my_pi.md).
 
 ## Routing algorithms
 
-Start with Auto. Choose Task, Execution, or Composite when you need more control. These names describe routing choices. The configuration keys are unchanged.
+Start with Auto. Choose Task or Execution when you need more control. These names describe routing choices. The configuration keys are unchanged.
 
 | Choice | How it chooses | TOML configuration |
 | --- | --- | --- |
 | **[Auto](docs/routing_algorithms/overview.md#auto)** | Uses the current default: Execution (Stage), efficient-first, with a confidence threshold of 0.5 and no classifier call. | `type = "auto"` |
 | **[Task](docs/routing_algorithms/llm_classifier_routing.md)** | A model judges whether the efficient model can handle the task. | `type = "llm_classifier"`, `mode = "capability"` |
 | **[Execution](docs/routing_algorithms/stage_router_routing.md)** | Uses recent tool activity and outcome signals to choose a model as the agent runs. | `type = "stage_router"` |
-| **[Composite](docs/routing_algorithms/composite_routing.md)** | Combines Task and Execution: a classifier sets the default model tier when execution signals are uncertain. | `type = "composite"` |
 
 Auto is a fixed preset. It does not compare strategies at runtime. The TOML runner supports `type = "auto"`. In Rust, use `StageRouterConfig::new(PickerMode::EfficientFirst, 0.5)` for the same preset.
 
-The [routing overview](docs/routing_algorithms/overview.md) lists all strategies, including the [Plan/Execute configuration for Stage](docs/routing_algorithms/stage_router_routing.md#plan-and-execute), [escalation](docs/routing_algorithms/escalation_router_routing.md), [advisor](docs/routing_algorithms/advisor_gate_routing.md), [sub-agent](docs/routing_algorithms/subagent_routing.md), and [random](docs/routing_algorithms/random_routing.md). Integration support varies: check the gateway guide before choosing an algorithm.
+The [routing overview](docs/routing_algorithms/overview.md) lists all strategies, including the [Plan/Execute configuration for Stage](docs/routing_algorithms/stage_router_routing.md#plan-and-execute), [escalation](docs/routing_algorithms/escalation_router_routing.md), and [random](docs/routing_algorithms/random_routing.md). Integration support varies: check the gateway guide before choosing an algorithm.
 
-[Prefill routing](docs/routing_algorithms/prefill_routing.md) is designed for fast, efficient model selection using a model's prefill activations and a classifier trained on your own evaluation data.
+Algorithms removed from the build are kept under [graveyard](graveyard/README.md).
 
 ## Evaluation and reference
 
@@ -158,16 +156,10 @@ Features and integrations recently merged into `main`.
   Pair a capable and an efficient model, and let Auto routing pick one for each request in Copilot Chat. [Setup guide →](examples/vscode/README.md)
 
 - **2026-10-16 · Route between Sonnet and Opus in Claude Code**\
-  Use your Claude login for automatic routing on Linux x86_64 and see the selected model in the status line. [Setup guide →](examples/claude/README.md)
-
-- **2026-10-15 · Use decision models in composite routing**\
-  Use Mercury Decide to judge tasks and Stage routing to adjust model selection as tools run. [Example configuration →](dev-server/config.toml)
-
-- **2026-10-13 · Use Jev to choose between models**\
-  Configure Jev as a task judge with candidate descriptions and a probability cutoff. [Configuration guide →](docs/routing_algorithms/composite_routing.md#decision-model-classifier)
+  Use your Claude login for automatic routing on Linux x86_64 and see the selected model in the status line. [Setup guide →](graveyard/examples/claude/README.md)
 
 - **2026-10-12 · Bring Switchyard to TypeScript and Pi**\
-  Select models in Node.js or try automatic routing through Pi’s virtual models. [TypeScript bindings →](bindings/typescript/README.md) · [Pi example →](examples/pi/README.md)
+  Select models in Node.js. [TypeScript bindings →](bindings/typescript/README.md)
 
 ## Community and license
 

@@ -34,7 +34,6 @@ must serve the IDs you configure.
 | Answer model | Context length, tool calling, input modalities, and requested output format for the actual workload. | [Model checks](../routing_algorithms/model_selection.md#check-the-efficient-model-before-you-route) |
 | LLM judge | Structured output matching the algorithm's verdict schema and sufficient output budget. | [Judge compatibility](../routing_algorithms/llm_classifier_routing.md#judge-model-compatibility) |
 | Decision model | Served question kinds and response fields matching the configured adapter. | [Decision protocol guide](../protocols/decisions.md) |
-| Local or trained router | The trained assets and backend expected by that algorithm. | [Prefill routing](../routing_algorithms/prefill_routing.md) |
 
 The **[measured model pairs](../routing_algorithms/model_selection.md#measured-pairs)**
 and **[benchmark configurations](../benchmarks.md)** are examples with recorded

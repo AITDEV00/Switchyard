@@ -20,9 +20,9 @@ LIBSY_TOOL_SIGNALS = ROOT / "crates" / "libsy" / "src" / "algorithms" / "util" /
 SCHEMA = ROOT / "docs" / "reference" / "toml_schema.md"
 GUIDE = ROOT / "docs" / "routing_algorithms" / "stage_router_routing.md"
 
-# `StageClassifierConfig` is shared with composite routes. A stage_router route
-# rejects these fields (see `StageClassifierConfig::task_classifier_config`), so
-# the pages name them as rejected rather than listing them as knobs.
+# A stage_router route rejects these classifier fields (see
+# `StageClassifierConfig::task_classifier_config`), so the pages name them as
+# rejected rather than listing them as knobs.
 REJECTED_CLASSIFIER_KEYS = {"classifier.response_schema", "classifier.policy"}
 
 FIELD = re.compile(r"^\s*(?:pub(?:\([a-z]+\))?\s+)?([a-z_][a-z0-9_]*)\s*:", re.M)
@@ -143,12 +143,11 @@ def test_derived_keys_include_the_known_shape() -> None:
         "tool_semantics.observe",
         "handoff_notes.escalation_note",
         "classifier.target",
-        "subagents",
     } <= keys
 
 
 def test_schema_lists_exactly_the_stage_router_keys() -> None:
-    check_section(section(SCHEMA.read_text(), "### `stage_router`", "### `auto`"))
+    check_section(section(SCHEMA.read_text(), "### `stage_router`", "### `stage_cascade`"))
 
 
 def test_guide_knob_reference_lists_exactly_the_stage_router_keys() -> None:

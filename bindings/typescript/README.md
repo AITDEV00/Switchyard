@@ -2,8 +2,7 @@
 
 TypeScript bindings for routing algorithms and buffered JSON translation.
 The host handles model and decision calls. `AlgorithmFactory` builds configured
-algorithms from deployment TOML; `CompositeRouter` provides the smaller composite
-routing API.
+algorithms from deployment TOML.
 
 Requires Node.js 22.19 or newer and the repository's Rust toolchain. The package
 is private. Its native addon is built for the local host. Linux is covered in CI.
@@ -68,7 +67,7 @@ Handles from `build()` accept only headers; supplied labels (including `[]`) or
 `taskId` are rejected.
 
 `coding.targetModels()` maps every possible call target to `{ client, id }`,
-including judges, subagents and ordered alternatives. Keys match emitted calls:
+including judges and ordered alternatives. Keys match emitted calls:
 logical target names for LLM calls, provider model IDs for Decision calls.
 This is a lookup, not an eligible pool; serve only emitted calls and outcome
 candidates. `targetModels()` is available only on `ConfiguredRoute` handles from
@@ -126,77 +125,6 @@ The provider client must honor the signal and have a request timeout. This also
 cleans up work when the algorithm stops waiting before the response arrives.
 For `LlmResponse.Stream`, `respond` finishes when the stream is delivered. Keep
 its HTTP request alive until stream completion or cancellation.
-
-## CompositeRouter
-
-The classifier picks one of two stage profiles for each turn: `efficient_first`
-or `capable_first`. Each profile keeps its own holds. The capable-first profile
-defaults to pinning the efficient tier after switching to it. Set
-`stage.capable_first.efficient_hold_turns: 0` to disable this hold. The
-efficient-first profile defaults to no efficient hold. Persist the returned state
-to retain holds.
-
-```ts
-import { CompositeRouter, type DecisionRequest, type DecisionResponse } from "@switchyard/libsy";
-
-const router = CompositeRouter.create({
-  targets: {
-    capable: "provider/large-model",
-    efficient: "provider/small-model",
-    classifier: "provider/decision-model",
-  },
-  classifier: {
-    classify_trigger: "user_turn",
-    fail_open: false,
-  },
-  stage: {
-    efficient_first: { threshold: 0.5 },
-    capable_first: { threshold: 0.2 },
-  },
-});
-
-// Supply an adapter for your classifier provider.
-declare function decide(request: DecisionRequest): Promise<DecisionResponse>;
-const controller = new AbortController();
-const selection = await router.route([
-  { role: "user", content: [{ type: "text", text: "Fix the parser" }] },
-], { decide, signal: controller.signal });
-// selection.model is a configured target model ID.
-```
-
-Each profile accepts `threshold`, `recent_window`, `capable_hold_turns`,
-`efficient_hold_turns`, and `capable_system_prompt`. When a profile routes to
-the capable model with a `capable_system_prompt`, `selection.systemPrompt` holds
-that prompt. Prepend it to the system prompt of the request you send.
-
-`create` synchronously validates the options. Reuse the router for concurrent
-requests. `route` takes `RoutingMessage` values with text, tool calls, and tool
-results. Pass the current branch's conversation on each call.
-
-`decide` receives protocol JSON with message-array `input` and named `questions`.
-Questions and answer values use `{ type, data }` tags. The router uses the
-packaged instructions and the `capable` and `efficient` choices. A response looks
-like this:
-
-```ts
-const response: DecisionResponse = {
-  answers: { route: {
-    value: { type: "choice", data: {
-      selected: "capable",
-      probabilities: { capable: 0.7, efficient: 0.3 },
-    } },
-  } },
-};
-```
-
-The judge selects capable-first when `probabilities.capable` is above
-`classifier.cutoff`, which defaults to `0.6`. Stage tool signals in the selected
-profile then select the final model. `user_turn` judges new user
-messages; `new_session` judges when carried state has no tier.
-
-Store `selection.state` when present and pass it as `options.state` on the next
-request on the same branch. Keep the previous state when the property is absent.
-Treat `CompositeState` as opaque. It carries the judge's tier and stage holds.
 
 ## Errors and cancellation
 

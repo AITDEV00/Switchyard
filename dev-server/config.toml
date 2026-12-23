@@ -32,18 +32,12 @@ decision_client = "decisions"
 # Best route
 [routes.auto]
 id = "switchyard/auto"
-type = "composite"
-
-[routes.auto.classifier]
-target = "classifier"
-classify_trigger = "user_turn"
-fail_open = false
-
-[routes.auto.stage]
+type = "stage_router"
 capable_target = "capable"
 efficient_target = "efficient"
-efficient_first_threshold = 0.5
-capable_first_threshold = 0.2
+picker = "efficient_first"
+confidence_threshold = 0.5
+recent_turn_window = 3
 
 # Basic routes
 
@@ -89,16 +83,6 @@ base_threshold = 0.5
 classify_trigger = "new_session"
 message_hash_fallback = true
 
-# Advisor
-
-[routes.advisor]
-id = "switchyard/advisor"
-type = "advisor"
-executor_target = "efficient"
-advisor_target = "capable"
-max_reviews = 3
-gate_stall_turns = 30
-gate_min_tool_results = 3
 
 # Codex "Approve for me" reviews
 

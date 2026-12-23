@@ -3,7 +3,6 @@
 Routing configurations:
 
 - [Stage Plan/Execute: Astra planner and Luna executor](#astra-planner-and-luna-executor)
-- [Advisor gate: Luna executor with Sol reviews](routing-profiles/deepswe-v11-advisor-gate-luna-sol.toml)
 - The [historical Plan/Execute configuration](#historical-planexecute-configuration) uses Sol as the planner and Luna as the executor.
 - [Stage router: Luna efficient tier with Sol capable tier](routing-profiles/deepswe-v11-stage-router-luna-sol.toml)
 

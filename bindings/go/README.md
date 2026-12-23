@@ -79,10 +79,10 @@ The backend is selected at build time: `cgo` with `switchyard_native` uses the
 native library; other builds use WASM. Both use `New(config)` and the same routing API.
 Call `Backend()` to report `"native"` or `"wasm"` without creating a router.
 
-Supply the model groups needed by the configured algorithm. Composite needs
-`any` for eligible answer targets, plus `capable`, `efficient`, and `judge`.
-Random and signal-only Stage need no host callback. For Composite, supply a
-`HostCall` that handles `Work.Type`:
+Supply the model groups needed by the configured algorithm. The LLM classifier
+needs `any` for eligible answer targets, plus `capable`, `efficient`, and `judge`.
+Random and signal-only Stage need no host callback. For an LLM classifier or
+escalation route, supply a `HostCall` that handles `Work.Type`:
 
 - `call_model`: call the ordered `Work.Models` candidates and return `Reply` with
   a normalized response and the target ID that answered in `ServedModel`.
@@ -114,9 +114,8 @@ Without a session ID, the first user message is used, or requests are assigned r
 Guest calls are serialized within each instance; host callbacks can overlap.
 A trap fails runs sharing that instance. It is replaced and its retained state is lost.
 
-Each instance has its own algorithm state. VGR's circuit breaker is not shared
-across the pool. Advisor's review budget is also per instance when no session ID
-is supplied. Enforce gateway-wide spending limits in the host.
+Each instance has its own algorithm state, including any session state retained by
+the LLM classifier. Enforce gateway-wide spending limits in the host.
 Message-based assignment does not give requests without session IDs persistent
 session state.
 

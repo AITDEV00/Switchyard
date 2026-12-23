@@ -25,7 +25,6 @@ use switchyard_protocol::{
 use crate::algorithm_factory::AlgorithmAndModels;
 use crate::eligibility::{EligibilityPolicy, validate_labels};
 use crate::route::ExecutionLane;
-use crate::runner::ModelPropertiesProbe;
 use crate::{
     AlgorithmFactory, AlgorithmSpec, AuxiliaryTarget, CallerAuthKind, DecisionTarget,
     ModelCapabilities, Route, Runner, RunnerError,
@@ -78,7 +77,7 @@ pub struct RouteTargets {
     /// This field lists the targets that answer requests, in algorithm order. It includes
     /// targets that only delegated sub-agent work uses.
     pub answer_targets: Vec<ConfiguredTarget>,
-    /// This field lists the targets the route calls only to decide, such as a judge or an advisor.
+    /// This field lists the targets the route calls only to decide, such as a judge.
     pub judge_targets: Vec<ConfiguredTarget>,
 }
 
@@ -174,7 +173,6 @@ pub(crate) struct RouteConfig {
     reasoning: Option<bool>,
     vision: Option<bool>,
     algorithm: AlgorithmSpec,
-    infra: Option<libsy::InfraPolicy>,
     eligibility: Option<TargetEligibilityConfig>,
 }
 
@@ -371,7 +369,6 @@ impl<'de> Deserialize<'de> for RouteConfig {
         let tool_calling = take_optional(&mut table, "tool_calling")?;
         let reasoning = take_optional(&mut table, "reasoning")?;
         let vision = take_optional(&mut table, "vision")?;
-        let infra = take_optional(&mut table, "infra")?;
         let eligibility = take_optional(&mut table, "eligibility")?;
         let algorithm = AlgorithmSpec::deserialize(toml::Value::Table(table))
             .map_err(serde::de::Error::custom)?;
@@ -382,7 +379,6 @@ impl<'de> Deserialize<'de> for RouteConfig {
             reasoning,
             vision,
             algorithm,
-            infra,
             eligibility,
         })
     }
@@ -888,19 +884,6 @@ impl DeploymentConfig {
                     })
                     .collect(),
             );
-            if let Some(infra) = &config.infra {
-                if !matches!(&config.algorithm, AlgorithmSpec::LlmClassifier { config }
-                    if matches!(config.mode, None | Some(crate::ClassifierMode::Capability))
-                        && config.escalation.is_none())
-                {
-                    return Err(RunnerError::configuration(format!(
-                        "route {route_name}: infra requires capability llm_classifier without escalation"
-                    )));
-                }
-                infra.validate().map_err(|error| {
-                    RunnerError::configuration_source(format!("route {route_name}: {error}"), error)
-                })?;
-            }
             Ok(RouteSetup {
                 route_name: route_name.as_str(),
                 config,
@@ -935,7 +918,6 @@ impl DeploymentConfig {
         let decision_clients = Arc::new(self.build_decision_clients(&mut provider_api_keys)?);
         let fallback_base_url = self.fallback_base_url()?;
         let mut routes = Vec::with_capacity(self.routes.len());
-        let mut model_properties_probes = BTreeMap::new();
         for entry in self.build_algorithms() {
             let RouteSetup {
                 route_name,
@@ -944,12 +926,6 @@ impl DeploymentConfig {
                 models,
             } = entry?;
             let capabilities = config.capabilities();
-            if let AlgorithmSpec::Vgr { config: vgr } = &config.algorithm
-                && let Some(probe) =
-                    self.build_model_properties_probe(&vgr.efficient_target, &clients)
-            {
-                model_properties_probes.insert(config.id.clone(), probe);
-            }
             let no_overrides = TargetOverrides::new();
             let standard_targets = self.resolve_lane_targets(&config.algorithm, &no_overrides)?;
             let decisions = self.resolve_decision_targets(
@@ -981,8 +957,7 @@ impl DeploymentConfig {
                 .into_iter()
                 .filter_map(|name| self.decision_target(name))
                 .collect();
-            let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets)
-                .with_infra(config.infra.clone());
+            let mut route = Route::from_lane(standard, caller_auth, capabilities, route_targets);
             if let Some(eligibility) = &config.eligibility {
                 let policy = EligibilityPolicy::new(
                     eligibility.require_explicit_requirements,
@@ -1003,8 +978,7 @@ impl DeploymentConfig {
         }
         let runner = Runner::new(routes)
             .with_fallback_url(fallback_base_url)
-            .with_provider_api_keys(provider_api_keys)
-            .with_model_properties_probes(model_properties_probes);
+            .with_provider_api_keys(provider_api_keys);
         Ok(runner)
     }
 
@@ -1015,11 +989,6 @@ impl DeploymentConfig {
         algorithm: &AlgorithmSpec,
         config: &TargetEligibilityConfig,
     ) -> RunnerResult<()> {
-        if !algorithm.supports_target_restrictions() {
-            return Err(RunnerError::configuration(format!(
-                "route {route_name} cannot use eligibility with prefill_router"
-            )));
-        }
         let callable = callable_targets(algorithm);
         for (source, alternatives) in &config.target_alternatives {
             if !callable.contains(source.as_str()) {
@@ -1466,27 +1435,6 @@ impl DeploymentConfig {
         Ok(Some(config.base_url.as_str().to_string()))
     }
 
-    fn build_model_properties_probe(
-        &self,
-        efficient_target_name: &str,
-        clients: &BTreeMap<String, Arc<TranslatingLlmClient>>,
-    ) -> Option<ModelPropertiesProbe> {
-        let efficient_target = self.targets.get(efficient_target_name)?;
-        let client_config = self.llm_clients.get(&efficient_target.llm_client)?;
-        if !matches!(
-            client_config.context_discovery,
-            Some(ContextDiscovery::LlamaCpp)
-        ) {
-            return None;
-        }
-        let client = clients.get(&efficient_target.llm_client)?;
-        Some(ModelPropertiesProbe {
-            model: ModelId::from(efficient_target_name),
-            format: client_config.format.wire_format(),
-            client: Arc::clone(client),
-        })
-    }
-
     fn build_anthropic_auxiliary_target(
         &self,
         route: &AlgorithmSpec,
@@ -1598,8 +1546,6 @@ impl<'de> Deserialize<'de> for HttpBaseUrl {
 struct LlmClientConfig {
     format: ClientFormat,
     base_url: HttpBaseUrl,
-    /// Opt-in context discovery for VGR's efficient target. Unset disables discovery.
-    context_discovery: Option<ContextDiscovery>,
     api_key_env: Option<String>,
     #[serde(default)]
     forward_auth: bool,
@@ -1615,12 +1561,6 @@ struct LlmClientConfig {
     /// Deadline in milliseconds for all attempts and the complete response. Unset is unbounded.
     timeout_ms: Option<u64>,
     responses_reasoning: Option<ResponsesReasoningPolicy>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ContextDiscovery {
-    LlamaCpp,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2222,35 +2162,6 @@ cutoff = 0.4
         Ok(())
     }
 
-    // A secondary verifier must not inherit the answer target's prompt after binding.
-    #[tokio::test]
-    async fn alternatives_reject_prompted_vgr_secondary_judge_alias() -> RunnerResult<()> {
-        let source = alternative_config(
-            "type = 'vgr'\nefficient_target = 'weak'\ncapable_target = 'strong'\njudge_target = 'strong'\ncapable_judge_target = 'classifier'",
-        )
-        .replace(
-            "classifier = ['approved_classifier']",
-            "classifier = ['approved_weak']",
-        )
-        .replace(
-            "[targets.approved_weak]",
-            "[targets.approved_weak]\nsystem_prompt = 'Answer the user.'",
-        );
-        let runner = Runner::from_toml(&source)?;
-        let mut request = Request::default();
-        require_target_labels(&mut request, ["private"])?;
-        let error = runner
-            .route("route")
-            .expect("VGR route")
-            .decide(request)
-            .await
-            .err()
-            .expect("secondary judge alias must fail before model I/O");
-        assert!(matches!(error, RunnerError::Configuration { .. }));
-        assert!(error.to_string().contains("routing-only target"), "{error}");
-        Ok(())
-    }
-
     #[test]
     fn factory_decision_ids_identify_one_client_across_alternatives() -> RunnerResult<()> {
         let source = format!(
@@ -2321,93 +2232,6 @@ weak_target = "weak"
         Ok(())
     }
 
-    // Decision IDs remain provider keys, so bindings cannot give one ID two clients.
-    #[tokio::test]
-    async fn alternatives_reject_ambiguous_composite_decision_clients() -> RunnerResult<()> {
-        let source = decision_eligibility_config().replace(
-            "decision_client = \"privacy\"\nlabels = [\"private\"]",
-            "decision_client = \"privacy\"",
-        );
-        let source = format!(
-            r#"{source}
-[decision_clients.other]
-format = "system_one"
-endpoint = "http://127.0.0.1:1/decisions"
-api_key_env = "PATH"
-timeout_ms = 1
-
-[decision_targets.secondary]
-id = "decision/secondary"
-decision_client = "privacy"
-
-[decision_targets.approved_primary]
-id = "decision/shared"
-decision_client = "privacy"
-labels = ["private"]
-
-[decision_targets.approved_secondary]
-id = "decision/shared"
-decision_client = "other"
-labels = ["private"]
-
-[routes.ambiguous]
-id = "switchyard/ambiguous"
-type = "composite"
-classifier = {{ target = "standard", classify_trigger = "user_turn", decision = {{ cutoff = 0.4 }} }}
-stage = {{ capable_target = "strong", efficient_target = "weak", confidence_threshold = 0.5 }}
-efficient = {{ classifier = {{ target = "secondary", decision = {{ cutoff = 0.4 }} }} }}
-
-[routes.ambiguous.eligibility.target_alternatives]
-standard = ["approved_primary"]
-secondary = ["approved_secondary"]
-"#
-        );
-        let runner = Runner::from_toml(&source)?;
-        let mut request = Request::default();
-        require_target_labels(&mut request, ["private"])?;
-        let factory_error = AlgorithmFactory::from_toml(&source)?
-            .build_configured()
-            .err()
-            .expect("ambiguous factory decisions must fail during construction");
-        let error = runner
-            .route("switchyard/ambiguous")
-            .expect("composite route")
-            .decide(request)
-            .await
-            .err()
-            .expect("ambiguous decision clients must fail before model I/O");
-        for error in [error, factory_error] {
-            assert!(matches!(error, RunnerError::Configuration { .. }));
-            assert!(
-                error
-                    .to_string()
-                    .contains("maps decision model decision/shared to different clients"),
-                "{error}"
-            );
-        }
-        let standard_alias = source.replace(
-            "id = \"decision/secondary\"\ndecision_client = \"privacy\"",
-            "id = \"decision/standard\"\ndecision_client = \"other\"",
-        );
-        let ungoverned = standard_alias
-            .split_once("[routes.ambiguous.eligibility.target_alternatives]")
-            .expect("alternatives fixture")
-            .0;
-        for source in [standard_alias.as_str(), ungoverned] {
-            let error = AlgorithmFactory::from_toml(source)?
-                .build_configured()
-                .err()
-                .expect("ambiguous standard decisions must fail during construction");
-            assert!(
-                error
-                    .to_string()
-                    .contains("maps decision model decision/standard to different clients"),
-                "{error}"
-            );
-        }
-        Ok(())
-    }
-
     #[test]
     fn eligibility_rejects_unknown_fields_and_invalid_scope() {
         let configured = eligible_pool_config();
@@ -2471,12 +2295,6 @@ secondary = ["approved_secondary"]
                 ),
                 "cannot use eligibility with forwarded caller authentication",
             ),
-            (
-                alternative_config(
-                    "type = 'prefill_router'\ntargets = ['weak']\ncheckpoint = 'unused'",
-                ),
-                "cannot use eligibility with prefill_router",
-            ),
         ] {
             let message = error_message(&invalid);
             assert!(
@@ -2488,17 +2306,7 @@ secondary = ["approved_secondary"]
 
     #[test]
     fn public_runner_from_toml_builds_a_deployment() -> RunnerResult<()> {
-        let config = format!(
-            "{VALID_CONFIG}\n[routes.classifier.infra]\n\
-             max_signal_age_ms = 1000\nmin_waiting_requests = 4\nmax_capable_inflight = 2"
-        );
-        let runner = Runner::from_toml(&config)?;
-        assert!(
-            Runner::from_toml(
-                &config.replace("min_waiting_requests = 4", "min_waiting_requests = 0")
-            )
-            .is_err()
-        );
+        let runner = Runner::from_toml(VALID_CONFIG)?;
 
         let classifier = runner
             .route("switchyard/classifier")
@@ -2613,136 +2421,6 @@ target = "strong"
         }
     }
 
-    fn vgr_config() -> String {
-        format!(
-            r#"{VALID_CONFIG}
-
-[routes.vgr]
-id = "switchyard/vgr"
-type = "vgr"
-efficient_target = "weak"
-capable_target = "strong"
-judge_target = "classifier"
-mode = "active"
-active_approval = "prospective-validation-and-canary-approved"
-task_typing = false
-"#
-        )
-    }
-
-    #[test]
-    fn vgr_compaction_is_opt_in_from_toml() -> RunnerResult<()> {
-        for setting in ["", "compact_handoff = false", "compact_handoff = true"] {
-            let source = format!("{}\nagentic_handoff = true\n{setting}\n", vgr_config());
-            let parsed: DeploymentConfig = toml::from_str(&source).expect("valid VGR config");
-            let AlgorithmSpec::Vgr { config } = &parsed.routes["vgr"].algorithm else {
-                panic!("expected VGR route");
-            };
-            assert_eq!(config.compact_handoff, setting.ends_with("= true"));
-            assert!(runner_from_toml(&source)?.route("switchyard/vgr").is_some());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn vgr_route_builds_and_rejects_unsafe_configuration() -> RunnerResult<()> {
-        let runner = runner_from_toml(&vgr_config())?;
-        assert!(runner.route("switchyard/vgr").is_some());
-
-        let compact = format!("{}\ncompact_handoff = true\n", vgr_config());
-        assert!(error_message(&compact).contains("compact_handoff requires agentic_handoff"));
-        let compact = format!("{compact}\nagentic_handoff = true\n");
-        assert!(
-            runner_from_toml(&compact)?
-                .route("switchyard/vgr")
-                .is_some()
-        );
-
-        let identical_ids = vgr_config().replace(
-            "efficient_target = \"weak\"",
-            "efficient_target = \"strong\"",
-        );
-        assert!(error_message(&identical_ids).contains("distinct efficient and capable model IDs"));
-
-        let bad_approval =
-            vgr_config().replace("prospective-validation-and-canary-approved", "approved");
-        assert!(error_message(&bad_approval).contains("approval attestation"));
-
-        let missing_target = vgr_config().replace(
-            "efficient_target = \"weak\"",
-            "efficient_target = \"missing\"",
-        );
-        assert!(error_message(&missing_target).contains("unknown target missing"));
-
-        let zero_cooldown = format!("{}breaker_cooldown_seconds = 0\n", vgr_config());
-        assert!(
-            error_message(&zero_cooldown).contains("breaker_cooldown_seconds must be a positive")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn vgr_local_server_example_builds_and_rejects_unknown_discovery() -> RunnerResult<()> {
-        let example = include_str!("../../../examples/vgr-local-servers.toml");
-        let runner = runner_from_toml(example)?;
-        assert!(runner.route("switchyard/vgr").is_some());
-        assert!(runner.route("switchyard/only-efficient").is_some());
-        let parsed: DeploymentConfig = toml::from_str(example).expect("valid VGR example");
-        assert!(matches!(
-            &parsed.routes["auxiliary"].algorithm,
-            AlgorithmSpec::Passthrough { target, .. } if target == "efficient"
-        ));
-        let invalid = example.replace(
-            "context_discovery = \"llama_cpp\"",
-            "context_discovery = \"guess\"",
-        );
-        assert!(error_message(&invalid).contains("unknown variant `guess`"));
-        Ok(())
-    }
-
-    fn with_subagent_llm_classifier(config: &str, route: &str, extra: &str) -> String {
-        let mut configured = config.to_string();
-        configured.push_str(&format!("\n[routes.{route}.subagents]\n"));
-        configured.push_str(
-            r#"type = "llm_classifier"
-mode = "custom"
-models = { judge = ["classifier"], capable = ["strong"], efficient = ["weak"], any = ["strong", "weak"] }
-default_target = "efficient"
-prompt = "Select a target for this delegated task."
-response_schema = '{"type":"object","properties":{"target":{"type":"string","enum":["capable","efficient"]}},"required":["target"],"additionalProperties":false}'
-policy = { type = "target_selector", selector = "/target" }
-classify_trigger = "new_session""#,
-        );
-        configured.push_str(extra);
-        configured
-    }
-
-    #[test]
-    fn subagent_models_stay_separate_from_the_parent_tiers() -> RunnerResult<()> {
-        // The sub-agent target is also the parent's capable tier. Merged into one group it
-        // would be indistinguishable from that tier, and delegated work would follow the
-        // parent's ordering instead of its own configured target.
-        let runner = runner_from_toml(&with_subagent_passthrough(&stage_config(), "stage"))?;
-        let models = runner
-            .route("switchyard/stage")
-            .expect("stage route should exist")
-            .models();
-
-        assert_eq!(
-            models.subagent_models_for(&Category::Any),
-            [ModelId::from("strong")]
-        );
-        assert_eq!(
-            models.models_for(&Category::Any),
-            [ModelId::from("strong"), ModelId::from("weak")]
-        );
-        Ok(())
-    }
-
-    fn with_subagent_passthrough(config: &str, route: &str) -> String {
-        format!("{config}\n[routes.{route}.subagents]\ntype = \"passthrough\"\ntarget = \"strong\"")
-    }
-
     fn stage_config() -> String {
         format!(
             r#"{VALID_CONFIG}
@@ -2770,215 +2448,6 @@ target = "stage_judge"
 base_threshold = 0.5
 "#
         )
-    }
-
-    fn composite_config() -> String {
-        format!(
-            r#"{VALID_CONFIG}
-[targets.tier_judge]
-id = "tier-judge/model"
-llm_client = "primary"
-
-[routes.composed]
-id = "switchyard/hier"
-type = "composite"
-
-[routes.composed.classifier]
-target = "tier_judge"
-base_threshold = 0.5
-classify_trigger = "user_turn"
-
-[routes.composed.stage]
-capable_target = "strong"
-efficient_target = "weak"
-confidence_threshold = 0.5
-capable_hold_turns = 2
-
-[routes.composed.stage.tool_semantics]
-new = ["send_message"]
-"#
-        )
-    }
-
-    #[test]
-    fn stage_and_composite_validate_hold_turns() {
-        let composite =
-            composite_config().replace("capable_hold_turns = 2", "capable_hold_turns = 0");
-        for source in [
-            stage_config(),
-            stage_config().replace("efficient_first", "capable_first"),
-            composite_config(),
-            format!("{composite}\n[routes.composed.efficient]\ncapable_hold_turns = 2"),
-            format!("{composite}\n[routes.composed.capable]\ncapable_hold_turns = 2"),
-        ] {
-            for field in ["capable_hold_turns", "efficient_hold_turns"] {
-                for (turns, valid) in [
-                    (-2_i64, false),
-                    (-1, true),
-                    (0, true),
-                    (3, true),
-                    (i64::from(u32::MAX), true),
-                    (i64::from(u32::MAX) + 1, false),
-                ] {
-                    let configured =
-                        source.replace("capable_hold_turns = 2", &format!("{field} = {turns}"));
-                    let result = AlgorithmFactory::from_toml(&configured)
-                        .and_then(|factory| factory.build());
-                    assert_eq!(result.is_ok(), valid, "{field} = {turns}");
-                    if let Err(error) = result {
-                        assert!(error.to_string().contains(field), "{error}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn composite_decision_judge_reuses_capability_validation() {
-        let source = composite_config().replace(
-            "[routes.composed.classifier]\ntarget = \"tier_judge\"\nbase_threshold = 0.5",
-            "[routes.composed.classifier]\ntarget = \"tier_judge\"",
-        ) + r#"
-[routes.composed.classifier.decision]
-cutoff = 0.4
-instructions = "candidate comparison"
-"#;
-        for (source, valid) in [
-            (source.clone(), true),
-            (
-                source.replace(
-                    "target = \"tier_judge\"",
-                    "target = \"tier_judge\"\nbase_threshold = 0.5",
-                ),
-                false,
-            ),
-            (source.replace("cutoff = 0.4", "cutoff = 1.1"), false),
-        ] {
-            let deployment: DeploymentConfig = toml::from_str(&source).unwrap();
-            let spec = &deployment.routes["composed"].algorithm;
-            assert_eq!(spec.classifier_targets().next().unwrap().0, "tier_judge");
-            assert_eq!(
-                spec.build_with_runtime_models("composed", &deployment.build_targets())
-                    .is_ok(),
-                valid
-            );
-        }
-    }
-
-    #[test]
-    fn decision_target_judges_use_default_decision_settings() -> RunnerResult<()> {
-        let source = format!(
-            r#"{VALID_CONFIG}
-[decision_clients.decisions]
-format = "openai_decisions"
-endpoint = "https://example.test/v1/decisions"
-api_key_env = "PATH"
-timeout_ms = 5000
-
-[decision_targets.judge]
-id = "decision/judge"
-decision_client = "decisions"
-
-[routes.judged]
-id = "switchyard/judged"
-type = "llm_classifier"
-classifier_target = "judge"
-strong_target = "strong"
-weak_target = "weak"
-
-[routes.staged]
-id = "switchyard/staged"
-type = "stage_router"
-capable_target = "strong"
-efficient_target = "weak"
-picker = "efficient_first"
-confidence_threshold = 1.0
-
-[routes.staged.classifier]
-target = "judge"
-
-[routes.composed]
-id = "switchyard/composed"
-type = "composite"
-
-[routes.composed.classifier]
-target = "judge"
-classify_trigger = "user_turn"
-
-[routes.composed.stage]
-capable_target = "strong"
-efficient_target = "weak"
-
-[routes.composed.efficient.classifier]
-target = "judge"
-"#
-        );
-        let factory = AlgorithmFactory::from_toml(&source)?;
-        let routes = &factory.config.routes;
-        for route in ["judged", "staged", "composed"] {
-            let judges: Vec<_> = routes[route].algorithm.classifier_targets().collect();
-            assert!(!judges.is_empty(), "{route}");
-            assert!(
-                judges
-                    .iter()
-                    .all(|(target, decision)| *target == "judge" && decision.is_some()),
-                "{route}"
-            );
-        }
-        // LLM judges keep their capability settings.
-        assert!(
-            routes["classifier"]
-                .algorithm
-                .classifier_targets()
-                .all(|(_, d)| d.is_none())
-        );
-        factory.build()?;
-        runner_from_toml(&source)?;
-        Ok(())
-    }
-
-    #[test]
-    fn composite_custom_judge_builds_and_rejects_capability_settings() -> RunnerResult<()> {
-        let source = composite_config().replace(
-            "base_threshold = 0.5\nclassify_trigger",
-            r#"mode = "custom"
-prompt = 'Select efficient or capable.'
-response_schema = '{"type":"object","properties":{"decision":{"type":"object","properties":{"target":{"type":"string","enum":["efficient","capable"]}},"required":["target"],"additionalProperties":false}},"required":["decision"],"additionalProperties":false}'
-policy = { type = "target_selector", selector = "/decision/target" }
-classify_trigger"#,
-        );
-        runner_from_toml(&source)?;
-        runner_from_toml(
-            &source.replace("mode = \"custom\"", "mode = \"custom\"\nfail_open = true"),
-        )?;
-        for (setting, expected) in [
-            (
-                "base_threshold = 0.5",
-                "composite custom classifier cannot use capability thresholds",
-            ),
-            (
-                "fail_open = false",
-                "composite custom classifiers always fail open",
-            ),
-        ] {
-            let invalid = source.replace(
-                "mode = \"custom\"",
-                &format!("mode = \"custom\"\n{setting}"),
-            );
-            assert!(error_message(&invalid).contains(expected));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn composite_route_builds_and_claims_both_tiers_and_its_judge() -> RunnerResult<()> {
-        let runner = runner_from_toml(&composite_config())?;
-        assert!(
-            runner
-                .models()
-                .any(|model| model.id.as_str() == "switchyard/hier")
-        );
-        Ok(())
     }
 
     #[test]
@@ -3026,32 +2495,6 @@ classify_trigger"#,
                 "expected {expected:?} in error, got: {message}"
             );
         }
-    }
-
-    #[test]
-    fn passthrough_and_stage_accept_subagent_routing() -> RunnerResult<()> {
-        let stage = stage_config();
-        let stage_with_classifier = with_subagent_llm_classifier(&stage, "stage", "");
-        let parsed: DeploymentConfig = toml::from_str(&stage_with_classifier).map_err(|error| {
-            RunnerError::configuration(format!("failed to parse stage config: {error}"))
-        })?;
-        let Some(stage_route) = parsed.routes.get("stage") else {
-            return Err(RunnerError::configuration("stage route is missing"));
-        };
-        let callable_targets = stage_route.callable_target_names();
-        for expected in ["strong", "weak", "stage_judge", "classifier"] {
-            assert!(callable_targets.contains(&expected));
-        }
-
-        for configured in [
-            with_subagent_llm_classifier(VALID_CONFIG, "passthrough", ""),
-            with_subagent_passthrough(VALID_CONFIG, "passthrough"),
-            stage_with_classifier,
-            with_subagent_passthrough(&stage, "stage"),
-        ] {
-            runner_from_toml(&configured)?;
-        }
-        Ok(())
     }
 
     // A routing-only judge cannot inherit the answer target's system prompt.
@@ -3276,15 +2719,6 @@ efficient_target = "weak"
     }
 
     #[test]
-    fn composite_stage_block_rejects_an_unknown_field() {
-        let config = composite_config().replace(
-            "confidence_threshold = 0.5",
-            "confidence_threshold = 0.5\nmagic = true",
-        );
-        assert!(error_message(&config).contains("unknown field"));
-    }
-
-    #[test]
     fn rejects_unknown_fields_and_algorithm_types() {
         let unknown_field =
             VALID_CONFIG.replace("schema_version = 1", "schema_version = 1\nmagic = true");
@@ -3424,19 +2858,6 @@ classifier_magic = true
                     "base_threshold = 0.5\nmessage_hash_fallback = true",
                 ),
                 "message_hash_fallback requires classify_trigger = new_session",
-            ),
-            (
-                with_subagent_llm_classifier(
-                    VALID_CONFIG,
-                    "passthrough",
-                    "\nmessage_hash_fallback = true",
-                ),
-                "cannot use message_hash_fallback",
-            ),
-            (
-                with_subagent_llm_classifier(VALID_CONFIG, "passthrough", "")
-                    .replace("mode = \"custom\"", "mode = \"capability\""),
-                "mode capability cannot use custom classifier fields",
             ),
             (
                 VALID_CONFIG.replace(
@@ -4003,318 +3424,6 @@ target = "claude"
             );
         }
         Ok(())
-    }
-
-    const ADVISOR_CONFIG: &str = r#"
-schema_version = 1
-
-[llm_clients.anthropic]
-format = "anthropic_messages"
-base_url = "https://example.test"
-
-[targets.executor]
-id = "executor/model"
-llm_client = "anthropic"
-
-[targets.advisor]
-id = "advisor/model"
-llm_client = "anthropic"
-
-[routes.gated]
-id = "switchyard/advisor"
-type = "advisor"
-executor_target = "executor"
-advisor_target = "advisor"
-"#;
-
-    #[test]
-    fn advisor_route_parses_with_defaults_and_builds() -> RunnerResult<()> {
-        let state = runner_from_toml(ADVISOR_CONFIG)?;
-        let route = state
-            .route("switchyard/advisor")
-            .expect("advisor route should exist");
-        let models = route.models();
-        // The gate calls the executor through `efficient`; `any` keeps it in the
-        // route's last-resort pool.
-        assert_eq!(
-            models.models_for(&Category::Efficient),
-            [ModelId::from("executor")]
-        );
-        assert_eq!(
-            models.models_for(&Category::Any),
-            [ModelId::from("executor")]
-        );
-        assert_eq!(
-            models.models_for(&Category::Judge),
-            [ModelId::from("advisor")]
-        );
-        assert_eq!(
-            state
-                .models()
-                .map(|model| model.id.as_str())
-                .collect::<Vec<_>>(),
-            ["switchyard/advisor"]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn advisor_route_accepts_every_gate_knob() -> RunnerResult<()> {
-        let tuned = ADVISOR_CONFIG.replace(
-            "advisor_target = \"advisor\"",
-            concat!(
-                "advisor_target = \"advisor\"\n",
-                "reviewer_system_prompt = \"review it\"\n",
-                "redo_feedback_prefix = \"REVIEWER SAYS: \"\n",
-                "gate_trigger = \"pattern\"\n",
-                "gate_trigger_pattern = 'task_complete[\"\\s>:]*true'\n",
-                "max_reviews = 2\n",
-                "gate_stall_turns = 40\n",
-                "gate_min_tool_results = 1\n",
-                "advisor_max_tokens = 1024\n",
-                "advisor_temperature = 0.0\n",
-                "transcript_max_chars = 100000\n",
-                "fail_open = false\n",
-                "context_window = 200000\n",
-                "tool_calling = true\n",
-                "reasoning = true",
-            ),
-        );
-        runner_from_toml(&tuned)?;
-        Ok(())
-    }
-
-    #[test]
-    fn advisor_route_rejects_unknown_keys() {
-        let invalid = ADVISOR_CONFIG.replace(
-            "advisor_target = \"advisor\"",
-            "advisor_target = \"advisor\"\nbogus_field = 1",
-        );
-        assert!(error_message(&invalid).contains("bogus_field"));
-    }
-
-    #[test]
-    fn advisor_route_requires_both_targets() {
-        let missing = ADVISOR_CONFIG.replace("advisor_target = \"advisor\"\n", "");
-        assert!(error_message(&missing).contains("advisor_target"));
-    }
-
-    #[test]
-    fn advisor_route_rejects_unknown_target() {
-        let invalid = ADVISOR_CONFIG.replace(
-            "advisor_target = \"advisor\"",
-            "advisor_target = \"missing\"",
-        );
-        assert!(error_message(&invalid).contains("missing"));
-    }
-
-    #[test]
-    fn advisor_route_rejects_invalid_pattern() {
-        let invalid = ADVISOR_CONFIG.replace(
-            "advisor_target = \"advisor\"",
-            "advisor_target = \"advisor\"\ngate_trigger = \"pattern\"\ngate_trigger_pattern = \"(unclosed\"",
-        );
-        assert!(error_message(&invalid).contains("not a valid regex"));
-    }
-
-    #[test]
-    fn advisor_route_rejects_pattern_without_pattern_trigger() {
-        let invalid = ADVISOR_CONFIG.replace(
-            "advisor_target = \"advisor\"",
-            "advisor_target = \"advisor\"\ngate_trigger_pattern = \"done\"",
-        );
-        assert!(
-            error_message(&invalid)
-                .contains("gate_trigger_pattern requires gate_trigger = \"pattern\"")
-        );
-    }
-
-    #[test]
-    fn advisor_route_pattern_trigger_requires_pattern() {
-        let invalid = ADVISOR_CONFIG.replace(
-            "advisor_target = \"advisor\"",
-            "advisor_target = \"advisor\"\ngate_trigger = \"pattern\"",
-        );
-        assert!(error_message(&invalid).contains("non-empty gate_trigger_pattern"));
-    }
-
-    #[test]
-    fn advisor_route_rejects_zero_max_reviews() {
-        let invalid = ADVISOR_CONFIG.replace(
-            "advisor_target = \"advisor\"",
-            "advisor_target = \"advisor\"\nmax_reviews = 0",
-        );
-        assert!(error_message(&invalid).contains("max_reviews must be at least 1"));
-    }
-
-    const STAGE_REVIEW_CONFIG: &str = r#"
-schema_version = 1
-
-[llm_clients.answers]
-format = "openai_chat"
-base_url = "https://example.test/v1"
-
-[decision_clients.decisions]
-format = "system_one"
-endpoint = "https://example.test/v1/systemone"
-api_key_env = "PATH"
-timeout_ms = 2000
-
-[targets.capable]
-id = "upstream/capable"
-llm_client = "answers"
-
-[targets.efficient]
-id = "upstream/efficient"
-llm_client = "answers"
-
-[targets.reviewer]
-id = "upstream/reviewer"
-llm_client = "answers"
-
-[decision_targets.tier_judge]
-id = "upstream/tier-judge"
-decision_client = "decisions"
-
-[routes.gated]
-id = "switchyard/stage-review"
-type = "stage_review"
-capable_target = "capable"
-efficient_target = "efficient"
-picker = "efficient_first"
-confidence_threshold = 0.5
-reviewer_target = "reviewer"
-
-[routes.gated.classifier]
-target = "tier_judge"
-
-[routes.gated.classifier.decision]
-cutoff = 0.6
-"#;
-
-    #[test]
-    fn stage_review_route_parses_with_defaults_and_builds() -> RunnerResult<()> {
-        let state = runner_from_toml(STAGE_REVIEW_CONFIG)?;
-        let route = state
-            .route("switchyard/stage-review")
-            .expect("stage_review route should exist");
-        let models = route.models();
-        assert_eq!(
-            models.models_for(&Category::Capable),
-            [ModelId::from("capable")]
-        );
-        assert_eq!(
-            models.models_for(&Category::Efficient),
-            [ModelId::from("efficient")]
-        );
-        assert_eq!(
-            models.models_for(&Category::Any),
-            [ModelId::from("capable"), ModelId::from("efficient")]
-        );
-        // The reviewer leads the Judge group: consults and revisions read its
-        // first model. The tier classifier resolves its own judge through its
-        // target override and never reads this group.
-        assert_eq!(
-            models.models_for(&Category::Judge),
-            [ModelId::from("reviewer")]
-        );
-        assert_eq!(
-            state
-                .models()
-                .map(|model| model.id.as_str())
-                .collect::<Vec<_>>(),
-            ["switchyard/stage-review"]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn stage_review_route_accepts_every_gate_knob() -> RunnerResult<()> {
-        let tuned = STAGE_REVIEW_CONFIG.replace(
-            "reviewer_target = \"reviewer\"",
-            concat!(
-                "reviewer_target = \"reviewer\"\n",
-                "reviewer_system_prompt = \"review the candidate\"\n",
-                "max_reviews = 2\n",
-                "review_max_tokens = 4096\n",
-                "review_temperature = 0.2\n",
-                "review_transcript_max_chars = 100000\n",
-                "review_fail_open = false\n",
-            ),
-        );
-        runner_from_toml(&tuned)?;
-        Ok(())
-    }
-
-    #[test]
-    fn stage_review_route_rejects_unknown_keys() {
-        let invalid = STAGE_REVIEW_CONFIG.replace(
-            "reviewer_target = \"reviewer\"",
-            "reviewer_target = \"reviewer\"\nbogus_field = 1",
-        );
-        assert!(error_message(&invalid).contains("bogus_field"));
-    }
-
-    #[test]
-    fn stage_review_route_requires_reviewer_target() {
-        let missing = STAGE_REVIEW_CONFIG.replace("reviewer_target = \"reviewer\"\n", "");
-        assert!(error_message(&missing).contains("reviewer_target"));
-    }
-
-    #[test]
-    fn stage_review_route_rejects_unknown_reviewer() {
-        let invalid = STAGE_REVIEW_CONFIG.replace(
-            "reviewer_target = \"reviewer\"",
-            "reviewer_target = \"missing\"",
-        );
-        assert!(error_message(&invalid).contains("missing"));
-    }
-
-    #[test]
-    fn stage_review_route_rejects_reviewer_as_a_tier() {
-        for tier in ["capable", "efficient"] {
-            let invalid = STAGE_REVIEW_CONFIG.replace(
-                "reviewer_target = \"reviewer\"",
-                &format!("reviewer_target = \"{tier}\""),
-            );
-            assert!(
-                error_message(&invalid).contains("reviewer_target must be a separate"),
-                "{invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn stage_review_route_rejects_zero_max_reviews() {
-        let invalid = STAGE_REVIEW_CONFIG.replace(
-            "reviewer_target = \"reviewer\"",
-            "reviewer_target = \"reviewer\"\nmax_reviews = 0",
-        );
-        assert!(error_message(&invalid).contains("max_reviews must be at least 1"));
-    }
-
-    #[test]
-    fn stage_review_route_lists_both_judges_as_decision_targets() {
-        let targets = route_targets(STAGE_REVIEW_CONFIG)
-            .expect("stage_review route should parse")
-            .pop()
-            .expect("one route");
-        let judge_names = targets
-            .judge_targets
-            .iter()
-            .map(|target| target.name.as_str())
-            .collect::<Vec<_>>();
-        // The reviewer consults and the tier classifier's judge each need a
-        // client; neither is a completion destination.
-        assert_eq!(judge_names, ["tier_judge", "reviewer"]);
-        assert_eq!(
-            targets
-                .answer_targets
-                .iter()
-                .map(|target| target.name.as_str())
-                .collect::<Vec<_>>(),
-            ["capable", "efficient"]
-        );
     }
 
     const STAGE_CASCADE_CONFIG: &str = r#"

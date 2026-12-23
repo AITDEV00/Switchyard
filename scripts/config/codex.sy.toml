@@ -1,4 +1,4 @@
-model = "composite-gpt-6-sol-gpt-6-luna"
+model = "switchyard/auto"
 model_provider = "sy"
 
 [model_providers.sy]
