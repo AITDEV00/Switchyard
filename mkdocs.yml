@@ -65,6 +65,7 @@ nav:
       - Runner Configuration (TOML): reference/toml_schema.md
       - OpenTelemetry: reference/opentelemetry.md
       - Rust API: reference/rust_api.md
+      - Third-Party References: reference/third_party_references.md
       - Context-Window Handling: operations/context_window.md
       - Troubleshooting: operations/troubleshooting.md
       - Known Issues: known_issues.md

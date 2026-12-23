@@ -1,0 +1,131 @@
+# Pinned third-party repositories that informed the fork's stage_cascade
+# implementation. They are read-only design references. No source code from
+# them is vendored or linked. Run scripts/fetch_third_party_repos.py to check
+# out the pinned commits.
+
+schema_version = 1
+
+[[repository]]
+name = "pydantic-ai"
+url = "https://github.com/pydantic/pydantic-ai.git"
+commit = "5126ee25af8ce684241f8897f3e36bed4c676722"
+license = "MIT"
+used_for = "Loop detector thresholds and windows, edit-invalidated verification, and verification command checks."
+switchyard_paths = [
+  "crates/libsy/src/algorithms/util/tool_signals.rs",
+  "crates/libsy/src/algorithms/stage_cascade/ledger.rs",
+]
+
+[[repository]]
+name = "software-agent-sdk"
+url = "https://github.com/OpenHands/software-agent-sdk.git"
+commit = "ef9322239aae6f63da46ae32828b5abbb958cbdf"
+license = "MIT"
+used_for = "Error streak and alternating action-observation loop thresholds."
+switchyard_paths = ["crates/libsy/src/algorithms/util/tool_signals.rs"]
+
+[[repository]]
+name = "reflexkit"
+url = "https://github.com/puro-software-ark/reflexkit.git"
+commit = "a5ca7e894e5f2919dacf68e3454a5885f7e60e86"
+license = "MIT"
+used_for = "Same-file churn and failing streak signals, and conservative progress weighting."
+switchyard_paths = [
+  "crates/libsy/src/algorithms/util/tool_signals.rs",
+  "crates/libsy/src/algorithms/stage_cascade/ledger.rs",
+]
+
+[[repository]]
+name = "semantic-router"
+url = "https://github.com/vllm-project/semantic-router.git"
+commit = "7e4afb38a04acd7db1fb7189f2b0a359ad76e7e9"
+license = "Apache-2.0"
+used_for = "Bounded shadow execution, session switch gate recovery and switch budgets, and judge citations."
+switchyard_paths = [
+  "crates/libsy/src/algorithms/stage_cascade/plan.rs",
+  "crates/libsy/src/algorithms/stage_cascade/tiers.rs",
+  "crates/libsy/src/algorithms/stage_cascade/ledger.rs",
+  "crates/libsy/src/algorithms/stage_cascade/shadow.rs",
+  "crates/libsy-llm-client/src/shadow.rs",
+  "crates/protocol/src/decision.rs",
+  "crates/libsy-llm-client/src/openai_decisions.rs",
+  "crates/libsy-llm-client/src/system_one.rs",
+]
+
+[[repository]]
+name = "agent-as-a-judge"
+url = "https://github.com/metauto-ai/agent-as-a-judge.git"
+commit = "43c2fa7b84ef0c1522e8250576e6798bace29dd0"
+license = "MIT"
+used_for = "Judge evidence citations validated against the supplied request context."
+switchyard_paths = [
+  "crates/protocol/src/decision.rs",
+  "crates/libsy/src/algorithms/util/llm_judge.rs",
+  "crates/libsy-llm-client/src/openai_decisions.rs",
+  "crates/libsy-llm-client/src/system_one.rs",
+]
+
+[[repository]]
+name = "Agentless"
+url = "https://github.com/OpenAutoCoder/Agentless.git"
+commit = "5ce5888b9f149beaace393957a55ea8ee46c9f71"
+license = "MIT"
+used_for = "Read-before-edit coverage, uncovered edits, no-op edits, and outcome comparison."
+switchyard_paths = [
+  "crates/libsy/src/algorithms/util/semantic_actions.rs",
+  "crates/libsy/src/algorithms/util/tool_signals.rs",
+  "crates/libsy/src/algorithms/stage_cascade/ledger.rs",
+]
+
+[[repository]]
+name = "Loopsbench"
+url = "https://github.com/microsoft/Loopsbench.git"
+commit = "f44331c1b41a37a84e33c8f11bcc3648d96b12ed"
+license = "MIT"
+used_for = "Failing-set deltas, distinct covered edits, and progress from verified work."
+switchyard_paths = [
+  "crates/libsy/src/algorithms/util/tool_signals.rs",
+  "crates/libsy/src/algorithms/stage_cascade/ledger.rs",
+]
+
+[[repository]]
+name = "DIO"
+url = "https://github.com/nisaral/DIO.git"
+commit = "67f2e3af70838bc9c13f04e269171e4855f25bea"
+license = "Apache-2.0"
+used_for = "Admission budget for unknown capacity, bounded conservative weighting, and repeated-failure thresholds."
+switchyard_paths = [
+  "crates/libsy/src/algorithms/stage_cascade/plan.rs",
+  "crates/libsy/src/algorithms/stage_cascade/tiers.rs",
+  "crates/libsy/src/algorithms/util/semantic_actions.rs",
+]
+
+[[repository]]
+name = "STEER"
+url = "https://github.com/helmsman12/STEER.git"
+commit = "04f5ad59bafa394b449f3e74e1b0529667a02cc7"
+license = "Apache-2.0"
+used_for = "Consecutive unchanged rounds before a repeated-read loop and conservative aggregation."
+switchyard_paths = ["crates/libsy/src/algorithms/util/semantic_actions.rs"]
+
+[[repository]]
+name = "automix"
+url = "https://github.com/automix-llm/automix.git"
+commit = "531af3ee3c4e4f4a53da1ffbc91dec4d6bb73781"
+license = "Apache-2.0"
+used_for = "Separating action evidence and verification cost from raw activity."
+switchyard_paths = [
+  "crates/libsy/src/algorithms/util/semantic_actions.rs",
+  "crates/libsy/src/algorithms/stage_cascade/ledger.rs",
+]
+
+[[repository]]
+name = "llm-d-router"
+url = "https://github.com/llm-d/llm-d-router.git"
+commit = "525dea403d105e440a37047eff0d8676207f01ef"
+license = "Apache-2.0"
+used_for = "Capacity headroom, utilization, and snapshot freshness gate for optional escalation."
+switchyard_paths = [
+  "crates/libsy/src/algorithms/util/capacity.rs",
+  "crates/libsy/src/algorithms/stage_cascade/tiers.rs",
+]
