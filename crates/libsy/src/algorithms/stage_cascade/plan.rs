@@ -554,36 +554,51 @@ impl StageCascadePlan {
         request: &Request,
         tier: &StageTierPlan,
     ) -> Option<HardRequirement> {
+        self.hard_rejections(request, tier).into_iter().next()
+    }
+
+    fn hard_rejections(
+        &self,
+        request: &Request,
+        tier: &StageTierPlan,
+    ) -> BTreeSet<HardRequirement> {
         let facts = RequestCapabilityFacts::of(&request.llm_request);
+        let mut rejected = BTreeSet::new();
         if facts.has_images && tier.supports_images != Some(true) {
-            return Some(HardRequirement::Images);
+            rejected.insert(HardRequirement::Images);
         }
         if facts.has_audio && tier.supports_audio != Some(true) {
-            return Some(HardRequirement::Audio);
+            rejected.insert(HardRequirement::Audio);
         }
         if facts.has_video && tier.supports_video != Some(true) {
-            return Some(HardRequirement::Video);
+            rejected.insert(HardRequirement::Video);
         }
         if facts.has_files && tier.supports_files != Some(true) {
-            return Some(HardRequirement::Files);
+            rejected.insert(HardRequirement::Files);
         }
         if facts.has_tools && tier.supports_tools != Some(true) {
-            return Some(HardRequirement::Tools);
+            rejected.insert(HardRequirement::Tools);
         }
         if let Some(limit) = tier.context_limit_tokens
             && facts.estimated_context_tokens > limit
         {
-            return Some(HardRequirement::Context);
+            rejected.insert(HardRequirement::Context);
         }
-        None
+        rejected
     }
 
     /// Returns every hard requirement no configured tier can satisfy for the request.
     pub fn unmet_requirements(&self, request: &Request) -> BTreeSet<HardRequirement> {
-        self.tiers
-            .iter()
-            .filter_map(|tier| self.hard_rejection(request, tier))
-            .collect()
+        let mut tiers = self.tiers.iter();
+        let Some(first) = tiers.next() else {
+            return BTreeSet::new();
+        };
+        let mut unmet = self.hard_rejections(request, first);
+        for tier in tiers {
+            let rejected = self.hard_rejections(request, tier);
+            unmet = unmet.intersection(&rejected).copied().collect();
+        }
+        unmet
     }
 
     /// Returns tiers eligible for the request's hard constraints, in rank order.

@@ -100,9 +100,7 @@ impl RunnerError {
                 None,
                 None,
             ),
-            Self::UnknownRouteModel(_)
-            | Self::IncompatibleCallerFormat(_)
-            | Self::AuxiliaryUnsupported => summary(
+            Self::IncompatibleCallerFormat(_) | Self::AuxiliaryUnsupported => summary(
                 RouteErrorKind::InvalidRequest,
                 RouteErrorPhase::BeforeResponse,
                 None,

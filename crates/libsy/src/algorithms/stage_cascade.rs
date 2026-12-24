@@ -103,26 +103,12 @@ impl StageCascade {
         let shadow = (config.policy.mode == StageCascadePolicyMode::Shadow)
             .then(|| config.policy.shadow.clone())
             .flatten();
-        if config.route_plan.is_some() {
-            return Ok(Self {
-                route: tiers::build_tiered_route(config, observer.clone())?,
-                shadow,
-                observer,
-            });
-        }
-        let fallback =
-            config
-                .llm_fallback
-                .as_ref()
-                .ok_or_else(|| crate::LibsyError::AlgorithmError {
-                    message: "stage_cascade requires a tiered decision judge".into(),
-                })?;
-        if fallback.config.tiered_judge().is_none() {
-            return Err(crate::LibsyError::AlgorithmError {
-                message: "stage_cascade requires a decision judge with tier choices".to_string(),
-            });
-        }
-        let route_plan = legacy_route_plan(&config)?;
+        let legacy_route = config.route_plan.is_none();
+        let route_plan = match config.route_plan.clone() {
+            Some(plan) => plan,
+            None => legacy_route_plan(&config)?,
+        };
+        validate_judge(&config, &route_plan, legacy_route)?;
         let config = StageRouterConfig {
             route_plan: Some(route_plan),
             ..config
@@ -133,6 +119,52 @@ impl StageCascade {
             observer,
         })
     }
+}
+
+fn validate_judge(
+    config: &StageRouterConfig,
+    plan: &StageCascadePlan,
+    required: bool,
+) -> Result<()> {
+    let Some(fallback) = config.llm_fallback.as_ref() else {
+        if required {
+            return Err(crate::LibsyError::AlgorithmError {
+                message: "stage_cascade requires a tiered decision judge".into(),
+            });
+        }
+        return Ok(());
+    };
+    let tiers =
+        fallback
+            .config
+            .tiered_judge()
+            .ok_or_else(|| crate::LibsyError::AlgorithmError {
+                message: "stage_cascade requires a decision judge with tier choices".to_string(),
+            })?;
+    for tier in &plan.tiers {
+        match tiers.get(&tier.id) {
+            Some(category) if category == &tier.category => {}
+            Some(category) => {
+                return Err(crate::LibsyError::AlgorithmError {
+                    message: format!(
+                        "stage_cascade decision judge maps tier {} to category {}, but the plan uses {}",
+                        tier.id,
+                        category.as_str(),
+                        tier.category.as_str()
+                    ),
+                });
+            }
+            None => {
+                return Err(crate::LibsyError::AlgorithmError {
+                    message: format!(
+                        "stage_cascade decision judge does not cover tier {}",
+                        tier.id
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn legacy_route_plan(config: &StageRouterConfig) -> Result<StageCascadePlan> {

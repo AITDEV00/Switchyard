@@ -9,8 +9,8 @@ use futures::{TryStreamExt, executor::block_on};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use switchyard_translation::{
-    ContentBlock, PreservationPolicy, ProviderExtensions, StopReason, TranslationEngine,
-    TranslationPolicy, WireFormat, encode_stream,
+    ContentBlock, PreservationPolicy, ProviderExtensions, StopReason, StreamTranslationState,
+    TranslationEngine, TranslationPolicy, WireFormat, encode_stream,
 };
 
 use common::{
@@ -565,6 +565,50 @@ fn responses_reasoning_usage_translates_to_openai_chat_usage_details() -> TestRe
         .find(|event| event["type"] == "response.completed")
         .ok_or("missing completion")?;
     assert_eq!(completed["response"]["usage"], body["usage"]);
+    Ok(())
+}
+
+#[test]
+fn responses_alias_usage_matches_between_buffered_and_streamed_paths() -> TestResult {
+    let engine = TranslationEngine::default();
+    let body = json!({
+        "id": "resp_alias_usage",
+        "object": "response",
+        "model": "gpt-alias",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok"}]
+        }],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 7,
+            "prompt_tokens_details": {"cached_tokens": 20, "cache_creation_tokens": 5}
+        }
+    });
+    let buffered = engine
+        .translate_response(
+            WireFormat::OpenAiResponses,
+            WireFormat::OpenAiChat,
+            &body,
+            &TranslationPolicy::default(),
+        )?
+        .body;
+    let mut state =
+        StreamTranslationState::new(WireFormat::OpenAiResponses, WireFormat::OpenAiChat);
+    let events = engine.translate_event(
+        &mut state,
+        WireFormat::OpenAiResponses,
+        WireFormat::OpenAiChat,
+        &json!({"type": "response.completed", "response": body}),
+    )?;
+    let chat = events
+        .iter()
+        .find_map(|event| event.get("usage"))
+        .ok_or("missing streamed usage")?;
+    assert_eq!(chat, &buffered["usage"]);
+    assert_eq!(state.usage.total_tokens, Some(107));
     Ok(())
 }
 

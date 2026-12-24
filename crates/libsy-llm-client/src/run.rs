@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
@@ -65,9 +65,9 @@ pub async fn run(
     let algorithm_name = algorithm.name().to_string();
     let run_started = Instant::now();
     let routing_clients = clients.clone();
-    // This says if we have an observer, put Some(..) in routing_observations.
-    // No observer means we don't want any routing_observations.
-    let routing_observations = observer.as_ref().map(|_| Arc::new(Mutex::new(Vec::new())));
+    // Routing observations are collected even without an observer so an
+    // algorithm-returned answer still contributes its latency metric.
+    let routing_observations = Some(Arc::new(Mutex::new(Vec::new())));
     let outcome = match clients.stored_state_owner(&request) {
         Some(owner) => Ok(continue_on(owner, &algorithm_name, request)),
         None => {
@@ -83,7 +83,8 @@ pub async fn run(
         .ok()
         .and_then(|outcome| outcome.response.as_ref())
         .and_then(Response::served_model);
-    emit_routing_observations(&observer, &routing_observations, answered_model);
+    let answered_duration =
+        emit_routing_observations(&observer, &routing_observations, answered_model);
     let outcome = outcome?;
     let shadow_config = algorithm.shadow_config().cloned();
     let shadow_observer = algorithm.observation_emitter();
@@ -109,7 +110,9 @@ pub async fn run(
             .and_then(Response::served_model)
             .unwrap_or(&selected_model_id);
         let served_model = clients.provider_model(served_model).clone();
-        metrics::observe_routed_request(&algorithm_name, &served_model, None, result)
+        let is_success = result.is_ok();
+        metrics::record_answered_routing_request(&served_model, answered_duration, is_success);
+        result
     } else {
         // A candidate the request's modality excludes must never be served,
         // whatever offered it: the algorithm's own fallback list, a queue
@@ -306,22 +309,26 @@ fn emit_routing_observations(
     observer: &Option<RunObserver>,
     observations: &Option<Arc<Mutex<Vec<RunObservation>>>>,
     answered_model: Option<&ModelId>,
-) {
-    let (Some(observer), Some(observations)) = (observer, observations) else {
-        return;
-    };
+) -> Option<Duration> {
+    let observations = observations.as_ref()?;
+    let mut answer_duration = None;
     let mut answer_observed = false;
     for observation in observations.lock().drain(..) {
-        observer(match observation {
+        let observation = match observation {
             RunObservation::LlmCall(call)
                 if !answer_observed && answered_model == Some(&call.selected_model) =>
             {
                 answer_observed = true;
+                answer_duration = Some(call.duration);
                 RunObservation::AnswerCall(call)
             }
             observation => observation,
-        });
+        };
+        if let Some(observer) = observer {
+            observer(observation);
+        }
     }
+    answer_duration
 }
 
 /// Serve one offloaded call and fulfill its promise.

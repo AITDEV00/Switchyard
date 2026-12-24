@@ -237,6 +237,62 @@ pub(crate) fn provider_extensions(
 }
 
 /// Invalid charges remain unknown so accounting can use configured token rates.
+pub(crate) fn responses_usage(value: &Map<String, Value>) -> crate::llm::Usage {
+    let aggregate_input_tokens = value
+        .get("input_tokens")
+        .or_else(|| value.get("prompt_tokens"))
+        .and_then(Value::as_u64);
+    let cached_input_tokens = value
+        .get("input_tokens_details")
+        .or_else(|| value.get("prompt_tokens_details"))
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    let cache_creation_input_tokens = value
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value.get("prompt_tokens_details").and_then(|details| {
+                details
+                    .get("cache_write_tokens")
+                    .and_then(Value::as_u64)
+                    .or_else(|| details.get("cache_creation_tokens").and_then(Value::as_u64))
+            })
+        });
+    let input_tokens = aggregate_input_tokens.map(|tokens| {
+        tokens
+            .saturating_sub(cached_input_tokens.unwrap_or(0))
+            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
+    });
+    let output_tokens = value
+        .get("output_tokens")
+        .or_else(|| value.get("completion_tokens"))
+        .and_then(Value::as_u64);
+    crate::llm::Usage {
+        provider_cost: provider_cost(value),
+        input_tokens,
+        cache: cache_usage_details(value, cached_input_tokens, cache_creation_input_tokens),
+        output_tokens,
+        total_tokens: value
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                aggregate_input_tokens
+                    .zip(output_tokens)
+                    .map(|(input, output)| input + output)
+            }),
+        reasoning_tokens: value
+            .get("output_tokens_details")
+            .and_then(|details| details.get("reasoning_tokens"))
+            .or_else(|| {
+                value
+                    .get("completion_tokens_details")
+                    .and_then(|details| details.get("reasoning_tokens"))
+            })
+            .and_then(Value::as_u64),
+    }
+}
+
 pub(crate) fn provider_cost(value: &Map<String, Value>) -> Option<f64> {
     value
         .get("cost")

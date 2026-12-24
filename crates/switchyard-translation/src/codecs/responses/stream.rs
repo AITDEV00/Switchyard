@@ -9,13 +9,13 @@ use serde_json::{Value, json};
 use crate::LlmResponseChunk;
 use crate::codecs::common::{
     collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
+    responses_usage,
 };
 use crate::codecs::stream::{
     StreamCodec, StreamTranslationState, record_source_identity,
     target_message_id_or_source_message_id, target_model_or_source_model,
 };
 use crate::format::{FormatId, WireFormat};
-use crate::llm::Usage;
 
 use super::buffered::encode_responses_usage;
 
@@ -1274,48 +1274,6 @@ fn decode_terminal_usage(
         state.usage = usage.clone();
         state.saw_backend_usage = true;
         out.push(LlmResponseChunk::Usage(usage));
-    }
-}
-
-// Normalizes OpenAI Responses token usage fields.
-fn responses_usage(usage: &serde_json::Map<String, Value>) -> Usage {
-    let aggregate_input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
-    let cached_input_tokens = usage
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_creation_input_tokens = usage
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64);
-    let input_tokens = aggregate_input_tokens.map(|tokens| {
-        tokens
-            .saturating_sub(cached_input_tokens.unwrap_or(0))
-            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
-    });
-    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(usage),
-        input_tokens,
-        cache: crate::codecs::common::cache_usage_details(
-            usage,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens,
-        total_tokens: usage
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .or_else(|| Some(aggregate_input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0))),
-        reasoning_tokens: usage
-            .get("output_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| {
-                usage
-                    .get("completion_tokens_details")
-                    .and_then(|details| details.get("reasoning_tokens"))
-            })
-            .and_then(Value::as_u64),
     }
 }
 

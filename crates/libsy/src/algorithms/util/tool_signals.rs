@@ -626,6 +626,7 @@ impl Default for ToolSignalProcessor {
 }
 
 impl ToolSignalProcessor {
+    #[cfg(test)]
     pub(crate) fn for_user_turn(&self, request: &Request) -> ToolSignals {
         extract_tool_signals_with_window_and_semantics(
             request,

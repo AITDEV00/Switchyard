@@ -261,6 +261,24 @@ pub(crate) fn record_routed_request(
     answer_duration: Option<Duration>,
     is_success: bool,
 ) {
+    record_request_outcome(selected_model, answer_duration, is_success);
+}
+
+/// Records an answer the algorithm returned from a completed routing call without
+/// counting that call's `llm_calls` metric a second time.
+pub(crate) fn record_answered_routing_request(
+    selected_model: &ModelId,
+    answer_duration: Option<Duration>,
+    is_success: bool,
+) {
+    record_request_outcome(selected_model, answer_duration, is_success);
+}
+
+fn record_request_outcome(
+    selected_model: &ModelId,
+    answer_duration: Option<Duration>,
+    is_success: bool,
+) {
     TOTAL_REQUESTS.fetch_add(1, Ordering::Relaxed);
     let attributes = [KeyValue::new("model", selected_model.to_string())];
     let meter = global::meter("switchyard");

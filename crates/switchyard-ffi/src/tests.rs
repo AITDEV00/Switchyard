@@ -664,6 +664,23 @@ fn invalid_router_input_returns_owned_errors() {
     unsafe { sy_string_free(error) };
 }
 
+#[test]
+fn router_rejects_unknown_target_references() {
+    let config = json!({
+        "algorithm": {"type": "passthrough", "target": "missing"},
+        "targets": {"capable": "capable"},
+    });
+    let input = CString::new(config.to_string()).unwrap();
+    let mut router = std::ptr::null_mut();
+    let error = unsafe { sy_router_new(input.as_ptr(), &mut router) };
+    assert!(!error.is_null());
+    assert!(router.is_null());
+    assert!(
+        error_message(error).contains("unknown target missing"),
+        "error should name the missing target"
+    );
+}
+
 // Unwinding panics become owned errors at the C boundary.
 #[test]
 fn panics_return_owned_errors() {

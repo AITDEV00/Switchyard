@@ -165,8 +165,8 @@ pub(crate) fn snapshot(
 pub(crate) struct AgentIdentity {
     agent_id: Option<String>,
     parent_agent_id: Option<String>,
-    /// [`Metadata::is_subagent_work`], the signal that sends a call to the
-    /// sub-agent route, rather than the weaker `is_subagent` hint.
+    /// [`Metadata::is_subagent_work`], the signal for delegated child-agent
+    /// work, rather than the weaker `is_subagent` hint.
     delegated: bool,
     kind: Option<String>,
     role: Option<String>,

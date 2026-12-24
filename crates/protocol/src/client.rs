@@ -242,6 +242,14 @@ pub struct ShadowCallResult {
     pub response_bytes: usize,
 }
 
+/// A failed shadow call with the number of HTTP attempts it consumed.
+pub struct ShadowCallFailure {
+    /// The client failure.
+    pub error: LlmClientError,
+    /// HTTP attempts made before returning the failure.
+    pub attempts: u32,
+}
+
 /// Performs the actual model call for a target. This is the one piece of I/O the
 /// library does not own — a host implements it over its own transport (HTTP SDK,
 /// in-process model, mock). It serves a call the stream consumer chose not to
@@ -276,6 +284,17 @@ pub trait RoutedLlmClient: Send + Sync {
         Err(LlmClientError::Configuration {
             message: "this client does not support isolated shadow calls".to_string(),
         })
+    }
+
+    /// Make a bounded shadow call and retain the attempt count on failure.
+    async fn call_shadow_with_attempts(
+        &self,
+        request: Request,
+        options: ShadowCallOptions,
+    ) -> Result<ShadowCallResult, ShadowCallFailure> {
+        self.call_shadow(request, options)
+            .await
+            .map_err(|error| ShadowCallFailure { error, attempts: 0 })
     }
 }
 

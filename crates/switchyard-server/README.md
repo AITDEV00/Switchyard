@@ -84,7 +84,7 @@ upstream, and a route's `id` is the model clients send to select that algorithm.
 Each target references an entry under `llm_clients`. All configured clients use
 `TranslatingLlmClient`; supported formats are `openai_chat`, `openai_responses`, and
 `anthropic_messages`. Supported algorithms are `noop`, `random`, `passthrough`,
-`llm_classifier`, `stage_router`, `stage_cascade`, and
+`llm_classifier`, `stage_router`, `stage_cascade`, `stage_cascade_tiers`, and
 [`auto`](../../docs/reference/toml_schema.md#auto).
 An `api_key_env` value names an environment variable. The TOML never contains the
 secret itself. If omitted, the client sends no authentication.

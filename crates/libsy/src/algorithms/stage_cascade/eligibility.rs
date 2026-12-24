@@ -17,16 +17,3 @@ pub struct TierCapabilities {
     /// Whether the reasoner tier accepts image input.
     pub reasoner_vision: Option<bool>,
 }
-
-impl TierCapabilities {
-    /// Whether any tier is explicitly constrained.
-    pub fn is_constrained(&self) -> bool {
-        [
-            self.efficient_vision,
-            self.capable_vision,
-            self.reasoner_vision,
-        ]
-        .into_iter()
-        .any(|vision| vision.is_some())
-    }
-}

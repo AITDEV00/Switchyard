@@ -13,6 +13,8 @@ use serde::Serialize;
 use stage_router::{StageRouterCumulative, StageRouterStatsSnapshot};
 
 const STAGE_ROUTER: &str = "stage_router";
+const STAGE_CASCADE: &str = "stage_cascade";
+const STAGE_CASCADE_TIERS: &str = "stage_cascade_tiers";
 
 /// Owns algorithm metric baselines behind the generic server stats interface.
 pub(super) struct AlgorithmStats {
@@ -38,9 +40,10 @@ impl AlgorithmStats {
         let algorithms: HashSet<_> = algorithms.into_iter().collect();
         let families = registry.gather();
         Self {
-            stage_router_baseline: algorithms
-                .contains(STAGE_ROUTER)
-                .then(|| StageRouterCumulative::collect(&families)),
+            stage_router_baseline: (algorithms.contains(STAGE_ROUTER)
+                || algorithms.contains(STAGE_CASCADE)
+                || algorithms.contains(STAGE_CASCADE_TIERS))
+            .then(|| StageRouterCumulative::collect(&families)),
             registry,
         }
     }

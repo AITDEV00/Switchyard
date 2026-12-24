@@ -12,7 +12,7 @@ use super::MAX_TEMPERATURE;
 use crate::codecs::common::{
     collect_responses_reasoning_text, encrypted_reasoning_data, encrypted_reasoning_item_id,
     is_anthropic_request, is_known_role_name, provider_extensions, reasoning_text_from_blocks,
-    scale_temperature, text_from_blocks,
+    responses_usage, scale_temperature, text_from_blocks,
 };
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::openai_media::{
@@ -2121,63 +2121,7 @@ fn decode_responses_usage(value: Option<&Value>) -> Usage {
     let Some(value) = value.and_then(Value::as_object) else {
         return Usage::default();
     };
-    let aggregate_input_tokens = value
-        .get("input_tokens")
-        .or_else(|| value.get("prompt_tokens"))
-        .and_then(Value::as_u64);
-    let cached_input_tokens = value
-        .get("input_tokens_details")
-        .or_else(|| value.get("prompt_tokens_details"))
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_creation_input_tokens = value
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            value.get("prompt_tokens_details").and_then(|details| {
-                details
-                    .get("cache_write_tokens")
-                    .and_then(Value::as_u64)
-                    .or_else(|| details.get("cache_creation_tokens").and_then(Value::as_u64))
-            })
-        });
-    let input_tokens = aggregate_input_tokens.map(|tokens| {
-        tokens
-            .saturating_sub(cached_input_tokens.unwrap_or(0))
-            .saturating_sub(cache_creation_input_tokens.unwrap_or(0))
-    });
-    let output_tokens = value
-        .get("output_tokens")
-        .or_else(|| value.get("completion_tokens"))
-        .and_then(Value::as_u64);
-    Usage {
-        provider_cost: crate::codecs::common::provider_cost(value),
-        input_tokens,
-        cache: crate::codecs::common::cache_usage_details(
-            value,
-            cached_input_tokens,
-            cache_creation_input_tokens,
-        ),
-        output_tokens,
-        total_tokens: value
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                aggregate_input_tokens
-                    .zip(output_tokens)
-                    .map(|(input, output)| input + output)
-            }),
-        reasoning_tokens: value
-            .get("output_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .or_else(|| {
-                value
-                    .get("completion_tokens_details")
-                    .and_then(|details| details.get("reasoning_tokens"))
-            })
-            .and_then(Value::as_u64),
-    }
+    responses_usage(value)
 }
 
 // Encodes normalized usage into Responses usage JSON.

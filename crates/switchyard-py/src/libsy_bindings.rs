@@ -976,28 +976,19 @@ impl PyAlgorithm {
     /// custom classifier's policy can select by name. An empty category name
     /// raises `ValueError`.
     ///
-    /// `subagent_models` is the same mapping for the delegated sub-agent scope.
-    /// Algorithms that route delegated work read it instead of `models`; when it
-    /// is omitted that scope is empty.
-    ///
     /// `headers`, when given, is normalized into the request's correlation
     /// [`Metadata`] exactly as an HTTP host would (`Metadata::from_headers`),
     /// so metadata-driven algorithms see the same signals in Python as when
     /// served over HTTP.
-    #[pyo3(signature = (request, models, subagent_models=None, headers=None))]
+    #[pyo3(signature = (request, models, headers=None))]
     fn run_stream(
         &self,
         request: &Bound<'_, PyAny>,
         models: HashMap<String, Vec<String>>,
-        subagent_models: Option<HashMap<String, Vec<String>>>,
         headers: Option<HashMap<String, String>>,
     ) -> PyResult<PyRunStream> {
         let request = request_from_python(request, headers)?;
-        let mut runtime_models = RuntimeModels::new(category_models_from_python(models)?);
-        if let Some(subagent_models) = subagent_models {
-            runtime_models =
-                runtime_models.with_subagent(category_models_from_python(subagent_models)?);
-        }
+        let runtime_models = RuntimeModels::new(category_models_from_python(models)?);
         Ok(PyRunStream::new(
             &self.inner,
             request,

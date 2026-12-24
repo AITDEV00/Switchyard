@@ -147,7 +147,7 @@ pub struct ConfiguredAlgorithm {
 }
 
 impl ConfiguredAlgorithm {
-    /// All possible call targets, including judges, subagents and ordered alternatives.
+    /// All possible call targets, including judges and ordered alternatives.
     /// Keys are LLM target names or Decision provider model IDs, matching emitted calls.
     /// This is a lookup, not an eligible pool; execute only returned call/outcome candidates.
     pub fn target_models(&self) -> &BTreeMap<ModelId, TargetModel> {

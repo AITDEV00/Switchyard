@@ -1656,7 +1656,7 @@ fn build_algorithm(
                     )));
                 }
                 let category = resolved_tier_category(tier)?;
-                if tier.default {
+                if tier.default && selected_default.as_deref() != Some(tier.id.as_str()) {
                     if selected_default.is_some() {
                         return Err(AlgorithmConfigError::new(format!(
                             "stage_cascade_tiers route {route_name}: more than one default tier"

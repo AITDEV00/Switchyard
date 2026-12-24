@@ -365,15 +365,23 @@ impl ShadowDispatcher {
                 }
             };
             let result = tokio::time::timeout_at(deadline, async {
-                let call = client.call_shadow(prepared, options).await?;
+                let call = client.call_shadow_with_attempts(prepared, options).await?;
                 let ShadowCallResult {
                     response,
                     attempts,
                     status_code,
                     response_bytes,
                 } = call;
-                let response = response.llm_response.into_agg().await?;
-                Ok::<_, LlmClientError>((attempts, status_code, response_bytes, response))
+                let response =
+                    response.llm_response.into_agg().await.map_err(|error| {
+                        switchyard_protocol::ShadowCallFailure { error, attempts }
+                    })?;
+                Ok::<_, switchyard_protocol::ShadowCallFailure>((
+                    attempts,
+                    status_code,
+                    response_bytes,
+                    response,
+                ))
             })
             .await;
             drop(permit);
@@ -423,8 +431,8 @@ impl ShadowDispatcher {
                         },
                     )
                 }
-                Ok(Err(error)) => {
-                    let (reason, status_code) = error_reason(&error);
+                Ok(Err(failure)) => {
+                    let (reason, status_code) = error_reason(&failure.error);
                     build_outcome(
                         &config,
                         &proposal,
@@ -440,7 +448,7 @@ impl ShadowDispatcher {
                             finished_at_ms,
                             queue_wait_ms,
                             latency_ms,
-                            attempts: 0,
+                            attempts: failure.attempts,
                             status_code,
                             response_bytes: None,
                             input_tokens: None,
@@ -638,17 +646,24 @@ fn error_reason(error: &LlmClientError) -> (&'static str, Option<u16>) {
         }
         LlmClientError::UpstreamHttp { status, .. } => ("upstream_status", Some(status.as_u16())),
         LlmClientError::Configuration { .. } => ("credential_unresolved", None),
+        LlmClientError::ResponseStateLimitExceeded { .. } => {
+            ("response_state_limit_exceeded", None)
+        }
+        LlmClientError::ResponseStateConflict => ("response_state_conflict", None),
         LlmClientError::InvalidResponse { .. } | LlmClientError::ResponseTranslation(_) => {
             ("malformed_response", None)
         }
         LlmClientError::RequestEncoding(_)
         | LlmClientError::RequestTranslation(_)
         | LlmClientError::InvalidRequest { .. } => ("encode_failed", None),
-        LlmClientError::ContextWindowExceeded { .. } => ("upstream_status", None),
+        LlmClientError::ContextWindowExceeded { .. } => ("context_window_exceeded", None),
         LlmClientError::Transport { .. } | LlmClientError::TemporarilyUnavailable => {
             ("transport_error", None)
         }
-        _ => ("transport_error", None),
+        LlmClientError::Host { .. } => ("host_error", None),
+        LlmClientError::Ffi { .. } => ("ffi_error", None),
+        LlmClientError::General(_) => ("general_error", None),
+        _ => ("other_error", None),
     }
 }
 

@@ -1455,6 +1455,12 @@ fn client_error(error: &LlmClientError) -> Response {
             "upstream_timeout",
         ),
         LlmClientError::RequestEncoding(message) => server_error(message),
+        LlmClientError::ResponseTooLarge { .. } => error_response(
+            StatusCode::BAD_GATEWAY,
+            error.to_string(),
+            "upstream_error",
+            "response_too_large",
+        ),
         _ => server_error(error.to_string()),
     }
 }

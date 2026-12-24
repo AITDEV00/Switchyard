@@ -28,10 +28,9 @@ type routerState struct {
 
 // Input supplies a normalized request and the host-approved model groups for this run.
 type Input struct {
-	Request        json.RawMessage     `json:"request"`
-	Models         map[string][]string `json:"models"`
-	SubagentModels map[string][]string `json:"subagent_models"`
-	Metadata       *RequestMetadata    `json:"metadata,omitempty"`
+	Request  json.RawMessage     `json:"request"`
+	Models   map[string][]string `json:"models"`
+	Metadata *RequestMetadata    `json:"metadata,omitempty"`
 }
 
 // RequestMetadata carries routing context separately from the model request.

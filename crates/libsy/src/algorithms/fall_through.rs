@@ -337,7 +337,7 @@ pub fn session_key(request: &Request) -> Option<String> {
     }
 }
 
-fn caller_scope(request: &Request) -> Option<&str> {
+pub(crate) fn caller_scope(request: &Request) -> Option<&str> {
     let headers = request.metadata.as_ref()?.http_headers.as_ref()?;
     let value = headers.get(CALLER_SCOPE_HEADER)?.to_str().ok()?.trim();
     (!value.is_empty() && value.len() <= 128).then_some(value)

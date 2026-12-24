@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use switchyard_protocol::Request;
 
+use crate::algorithms::fall_through::caller_scope;
 use crate::algorithms::util::tool_signals::{FailingSet, ToolSignals, failing_set_delta};
 
 pub const MAX_LEDGER_ENTRIES: usize = 4096;
@@ -337,12 +338,7 @@ pub fn classify_tool_signals(signals: Option<&ToolSignals>) -> OutcomeObservatio
 fn session_scoped_key(request: &Request) -> Option<String> {
     let metadata = request.metadata.as_ref()?;
     let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
-    let caller_scope = metadata
-        .http_headers
-        .as_ref()
-        .and_then(|headers| headers.get("x-switchyard-caller-scope"))
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let caller_scope = caller_scope(request).unwrap_or("");
     Some(format!("{caller_scope}\u{1f}{session}"))
 }
 
@@ -351,13 +347,7 @@ fn scoped_key(request: &Request) -> Option<String> {
     let session = metadata.session_id.as_deref().filter(|id| !id.is_empty())?;
     let agent = metadata.agent_id.as_deref().unwrap_or("");
     let task = metadata.task_id.as_deref().unwrap_or("");
-    let caller_scope = request
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.http_headers.as_ref())
-        .and_then(|headers| headers.get("x-switchyard-caller-scope"))
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
+    let caller_scope = caller_scope(request).unwrap_or("");
     Some(format!(
         "{caller_scope}\u{1f}{session}\u{1f}{agent}\u{1f}{task}"
     ))
@@ -425,6 +415,28 @@ mod tests {
         assert!(!a.recovery_ready_with(2));
         assert!(!b.recovery_ready_with(2));
         assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn caller_scope_whitespace_and_oversize_normalize_like_fallthrough() {
+        assert_eq!(
+            scoped_key(&request("s1", "  caller-a  ")),
+            scoped_key(&request("s1", "caller-a")),
+            "surrounding whitespace is trimmed before keying"
+        );
+        let oversized = "x".repeat(129);
+        let without_scope = Request {
+            metadata: Some(Metadata {
+                session_id: Some("s1".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            scoped_key(&request("s1", &oversized)),
+            scoped_key(&without_scope),
+            "an oversized caller scope is rejected as if absent"
+        );
     }
 
     #[test]

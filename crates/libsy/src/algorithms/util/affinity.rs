@@ -14,8 +14,7 @@
 //!
 //! Identity is derived from correlation metadata: by default, a request is keyed by its
 //! session, and a sub-agent is keyed more finely by `session + agent` — a subset of its
-//! session. [`AffinityRouter::for_subagents`] narrows affinity to delegated child-agent
-//! work, leaving root and harness-maintenance traffic to later classifiers on every turn.
+//! session.
 
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -128,8 +127,6 @@ pub(crate) fn starts_user_turn(request: &Request) -> bool {
 pub struct AffinityRouter {
     /// When set, only these models are retained; a decision for any other model is not latched.
     latch_only: Option<HashSet<ModelId>>,
-    /// Whether requests other than delegated sub-agent work should abstain.
-    subagents_only: bool,
     /// In absence of headers, use the message hash based fallback key to do task based routing
     message_hash_fallback: bool,
     /// Whether a new user message drops the assignment so the judge runs again.
@@ -147,17 +144,6 @@ impl AffinityRouter {
     /// Creates a router that latches every decision.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Creates a router that retains assignments only for delegated child-agent work.
-    ///
-    /// Root and harness-maintenance requests always abstain, so a later classifier selects
-    /// them on every turn.
-    pub fn for_subagents() -> Self {
-        Self {
-            subagents_only: true,
-            ..Self::default()
-        }
     }
 
     /// Uses the first user-message text as a fallback key when metadata has no session.
@@ -190,11 +176,6 @@ impl AffinityRouter {
     fn affinity_key(&self, request: &Request) -> Option<RoutingIdentity> {
         let metadata = request.metadata.as_ref();
         let is_subagent = metadata.is_some_and(|metadata| metadata.is_subagent);
-        let is_subagent_work = metadata.is_some_and(|metadata| metadata.is_subagent_work());
-        // This mode handles only delegated work; root and maintenance requests fall through.
-        if self.subagents_only && !is_subagent_work {
-            return None;
-        }
 
         // Child requests require their explicit session + agent identity and never fall
         // back to task text.
@@ -507,26 +488,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagent_only_retains_children_without_latching_root_traffic() -> Result<(), BoxErr> {
-        let router = AffinityRouter::for_subagents();
-        let mut state = State::default();
-
-        let mut root = request(session("session-1", "root-agent"));
-        retain(&router, &mut state, &mut root, "model-a").await?;
-        assert!(scores(&router, &mut state, &mut root).await?.is_empty());
-
-        let mut first_child_turn = request(subagent("child-1", "task-1"));
-        retain(&router, &mut state, &mut first_child_turn, "model-b").await?;
-        let mut later_child_turn = request(subagent("child-1", "task-2"));
-        let scores = scores(&router, &mut state, &mut later_child_turn).await?;
-        assert_eq!(
-            scores.first().map(|score| score.target.as_str()),
-            Some("model-b")
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn first_decision_wins() -> Result<(), BoxErr> {
         let router = AffinityRouter::new();
         let mut state = State::default();
@@ -647,21 +608,6 @@ mod tests {
             scores(&router, &mut state, &mut other_task)
                 .await?
                 .is_empty()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn subagents_only_root_traffic_does_not_warn() -> Result<(), BoxErr> {
-        // Abstaining on root traffic is this mode's contract, so it must not warn.
-        let router = AffinityRouter::for_subagents();
-        let mut state = State::default();
-
-        let mut root = request(session("session-1", "agent-1"));
-        assert!(scores(&router, &mut state, &mut root).await?.is_empty());
-        assert!(
-            router.should_warn_unkeyed(),
-            "an intentional abstention should leave the warning unconsumed"
         );
         Ok(())
     }

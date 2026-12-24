@@ -279,4 +279,16 @@ mod tests {
         assert_eq!(after_reset.routing_decisions["override"].total, 1);
         assert!(!after_reset.routing_decisions.contains_key("dimensions"));
     }
+
+    #[test]
+    fn cascade_algorithms_enable_the_stage_router_stats_block() {
+        for algorithm in ["stage_cascade", "stage_cascade_tiers"] {
+            let registry = Registry::new();
+            let stats = StatsAccumulator::new(registry, [algorithm]);
+            assert!(
+                stats.snapshot().algorithm_stats.stage_router.is_some(),
+                "{algorithm} must expose stage_router stats"
+            );
+        }
+    }
 }

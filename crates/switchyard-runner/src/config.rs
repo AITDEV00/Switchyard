@@ -74,8 +74,7 @@ pub struct RouteTargets {
     pub id: ModelId,
     /// This field holds the route's `type`, such as `stage_router`.
     pub kind: &'static str,
-    /// This field lists the targets that answer requests, in algorithm order. It includes
-    /// targets that only delegated sub-agent work uses.
+    /// This field lists the targets that answer requests, in algorithm order.
     pub answer_targets: Vec<ConfiguredTarget>,
     /// This field lists the targets the route calls only to decide, such as a judge.
     pub judge_targets: Vec<ConfiguredTarget>,
@@ -3846,6 +3845,17 @@ instructions = "pick a tier"
         );
         Ok(())
     }
+    #[test]
+    fn stage_cascade_tiers_allows_matching_default_declarations() -> RunnerResult<()> {
+        let config = STAGE_CASCADE_TIERS_CONFIG.replace(
+            "[[routes.auto.tiers]]\nid = \"fast\"\ntarget = \"fast\"",
+            "[[routes.auto.tiers]]\nid = \"fast\"\ntarget = \"fast\"\ndefault = true",
+        );
+        let state = runner_from_toml(&config)?;
+        assert!(state.route("adeo/auto").is_some());
+        Ok(())
+    }
+
     #[test]
     fn stage_cascade_tiers_policy_and_hard_capabilities_parse() -> RunnerResult<()> {
         let config = STAGE_CASCADE_TIERS_CONFIG

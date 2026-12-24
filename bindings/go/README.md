@@ -136,8 +136,8 @@ are released only after native cleanup has waited for callbacks to return.
 Call `Close` when finished; Go garbage collection does not release the router.
 
 `New` checks ABI generation 1 against the native library or WASM module. Scope session and agent
-IDs to the host's tenant and conversation. `Input.Metadata` and
-`Input.SubagentModels` carry routing context separately from provider requests.
+IDs to the host's tenant and conversation. `Input.Metadata` carries routing context
+separately from provider requests.
 
 ## Test
 

@@ -1403,9 +1403,22 @@ async fn observed_run_reports_one_successful_routed_call() -> switchyard_libsy::
 #[tokio::test]
 async fn answered_routing_call_keeps_its_execution_phase() -> switchyard_libsy::Result<()> {
     let _guard = serialize_test().lock().await;
-    let (store, _, _, _, _) = telemetry();
+    let (store, exporter, provider, _, _) = telemetry();
     const ALGO: &str = "answered-routing-call";
     const MODEL: &str = "answer-from-routing";
+    let before = flushed_metrics(exporter, provider);
+    let request_attrs = [("model", MODEL)];
+    let call_attrs = [
+        ("algorithm", ALGO),
+        ("selected_model", MODEL),
+        ("outcome", "ok"),
+    ];
+    let requests_before =
+        u64_counter_value(&before, "switchyard.requests", &request_attrs).unwrap_or(0);
+    let latency_before =
+        f64_histogram_count(&before, "switchyard.model_call_latency_ms", &request_attrs)
+            .unwrap_or(0);
+    let calls_before = u64_counter_value(&before, "switchyard.llm_calls", &call_attrs).unwrap_or(0);
 
     switchyard_llm_client::run(
         Arc::new(RoutingCallAlgo {
@@ -1425,6 +1438,24 @@ async fn answered_routing_call_keeps_its_execution_phase() -> switchyard_libsy::
     assert_eq!(
         span.fields.get("switchyard.call_phase").map(String::as_str),
         Some("routing")
+    );
+    let snapshots = flushed_metrics(exporter, provider);
+    assert_eq!(
+        u64_counter_value(&snapshots, "switchyard.requests", &request_attrs),
+        Some(requests_before + 1)
+    );
+    assert_eq!(
+        f64_histogram_count(
+            &snapshots,
+            "switchyard.model_call_latency_ms",
+            &request_attrs
+        ),
+        Some(latency_before + 1)
+    );
+    assert_eq!(
+        u64_counter_value(&snapshots, "switchyard.llm_calls", &call_attrs),
+        Some(calls_before + 1),
+        "the routing call must still be counted once, not twice"
     );
     Ok(())
 }
@@ -1627,6 +1658,18 @@ impl RoutedLlmClient for HostErrorClient {
     }
 }
 
+struct ContextWindowClient;
+
+#[async_trait]
+impl RoutedLlmClient for ContextWindowClient {
+    async fn call(&self, request: Request) -> Result<Response, LlmClientError> {
+        Err(LlmClientError::ContextWindowExceeded {
+            model: request.model_id().unwrap_or_default(),
+            message: LEAKED_CONTENT.to_string(),
+        })
+    }
+}
+
 #[tokio::test]
 async fn streamed_usage_updates_the_client_call_span() -> switchyard_libsy::Result<()> {
     let _guard = serialize_test().lock().await;
@@ -1774,6 +1817,40 @@ async fn host_error_source_is_redacted_from_the_client_call_span() {
         Some("host")
     );
     assert!(!format!("{client_span:?}").contains(LEAKED_CONTENT));
+}
+
+#[tokio::test]
+async fn context_window_body_is_redacted_from_the_client_call_span() {
+    let _guard = serialize_test().lock().await;
+    let (store, _, _, _, _) = telemetry();
+    const MODEL: &str = "obs-context-window-model";
+    let result = run(
+        algo("obs-context-window-algo", MODEL),
+        Arc::new(ContextWindowClient),
+        request_with_metadata("obs-context-window-session", "obs-context-window-corr"),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(LibsyError::ClientCall {
+            source: LlmClientError::ContextWindowExceeded { .. },
+            ..
+        })
+    ));
+
+    let spans = store.spans();
+    let client_span = find_span(&spans, "libsy.client_call", "selected_model", MODEL);
+    assert_eq!(
+        client_span.fields.get("error.type").map(String::as_str),
+        Some("context_window_exceeded")
+    );
+    let error = client_span
+        .fields
+        .get("error")
+        .map(String::as_str)
+        .unwrap_or("");
+    assert!(error.contains("context window exceeded"), "{client_span:?}");
+    assert!(!error.contains(LEAKED_CONTENT), "{client_span:?}");
 }
 
 /// Verifies that the client span retains the HTTP status without the upstream body.

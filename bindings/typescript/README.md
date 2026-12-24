@@ -135,14 +135,12 @@ its HTTP request alive until stream completion or cancellation.
 | `ERR_ROUTING` | The algorithm or classifier call failed |
 | `ABORT_ERR` | Routing was cancelled; the error name is `AbortError` |
 
-A rejected `decide` call follows `classifier.fail_open`. With `false`, routing
-fails with the original error as `cause`. With `true`, routing keeps the previous
-tier or uses the efficient-first profile. An answer without a usable probability for the
-`apply_cutoff_to` choice (`capable` by default) follows the same policy.
+A routing or classifier failure rejects with `ERR_ROUTING` and the original
+error as `cause`; the configured route policy controls fail-open behavior.
 
-An aborted signal closes the Rust run and rejects promptly, including while
-`decide` is pending. Late callback results are ignored. Pass the same signal to
-your classifier client to cancel its work too.
+An aborted signal closes the Rust run and rejects promptly with `ABORT_ERR`.
+Late callback results are ignored. Pass the same signal to your provider client
+to cancel its work too.
 
 ## Buffered JSON translation
 

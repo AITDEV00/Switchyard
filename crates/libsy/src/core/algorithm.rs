@@ -42,18 +42,11 @@ pub type StepStream = Pin<Box<dyn Stream<Item = Result<Step>> + Send>>;
 /// The models one algorithm run may use, grouped by [`Category`]. Within a
 /// category they are ordered best-first.
 ///
-/// Delegated sub-agent work gets its own groups, reachable only through
-/// [`Driver::for_subagent`]. Keeping them separate is what stops a sub-agent's
-/// `capable` from resolving to the parent's, and stops the parent falling back
-/// onto a model only its sub-agents were given.
-///
 /// One run's driver clones all read the same value, so it is passed as
 /// `Arc<RuntimeModels>` rather than cloned per driver.
 #[derive(Clone, Debug, Default)]
 pub struct RuntimeModels {
-    /// When using subagents this is the parent agent category.
     by_category: HashMap<Category, Vec<ModelId>>,
-    subagent: Option<HashMap<Category, Vec<ModelId>>>,
     has_target_restriction: bool,
     provider_models: HashMap<ModelId, ModelId>,
     /// Targets every image-carrying completion may go to, when the route
@@ -68,7 +61,6 @@ impl RuntimeModels {
     pub fn new(by_category: HashMap<Category, Vec<ModelId>>) -> Self {
         Self {
             by_category,
-            subagent: None,
             has_target_restriction: false,
             provider_models: HashMap::new(),
             image_targets: None,
@@ -84,12 +76,6 @@ impl RuntimeModels {
     /// Returns the provider model for a routing key, or the key for direct library callers.
     pub fn provider_model<'a>(&'a self, target: &'a ModelId) -> &'a ModelId {
         self.provider_models.get(target).unwrap_or(target)
-    }
-
-    /// Adds the groups used for delegated sub-agent work.
-    pub fn with_subagent(mut self, models: HashMap<Category, Vec<ModelId>>) -> Self {
-        self.subagent = Some(models);
-        self
     }
 
     /// Rejects routing calls and completion candidates outside the configured model groups.
@@ -138,12 +124,10 @@ impl RuntimeModels {
         if !self.has_target_restriction {
             return Ok(());
         }
-        // Include delegated groups: the parent driver publishes subagent outcomes too.
         for target in targets {
             if !self
                 .by_category
                 .values()
-                .chain(self.subagent.iter().flat_map(HashMap::values))
                 .any(|models| models.contains(target))
             {
                 return Err(LibsyError::TargetNotFound {
@@ -189,27 +173,12 @@ impl RuntimeModels {
     pub fn models_for(&self, category: &Category) -> &[ModelId] {
         self.by_category.get(category).map_or(&[], Vec::as_slice)
     }
-
-    /// The models delegated sub-agent work uses for `category`, ordered best-first.
-    pub fn subagent_models_for(&self, category: &Category) -> &[ModelId] {
-        self.subagent
-            .as_ref()
-            .and_then(|models| models.get(category))
-            .map_or(&[], Vec::as_slice)
-    }
 }
 
 impl From<HashMap<Category, Vec<ModelId>>> for RuntimeModels {
     fn from(by_category: HashMap<Category, Vec<ModelId>>) -> Self {
         Self::new(by_category)
     }
-}
-
-/// Which of a [`RuntimeModels`]' groups a driver reads.
-#[derive(Clone, Copy)]
-enum Scope {
-    Parent,
-    Subagent,
 }
 
 /// An offloaded model call, surfaced inside [`Step::CallModel`].
@@ -500,8 +469,6 @@ pub struct Driver {
     /// Every group this run may route over, shared by all driver clones.
     models: Arc<RuntimeModels>,
 
-    /// Which of those groups this driver reads.
-    scope: Scope,
     judge: Option<ModelId>,
 }
 
@@ -524,7 +491,6 @@ impl Driver {
                 evidence: Arc::new(Mutex::new(RunEvidence::default())),
                 state: Arc::new(Mutex::new(State::default())),
                 models,
-                scope: Scope::Parent,
                 judge: None,
             },
             step_rx,
@@ -681,10 +647,7 @@ impl Driver {
         {
             return std::slice::from_ref(judge);
         }
-        match self.scope {
-            Scope::Parent => self.models.models_for(category),
-            Scope::Subagent => self.models.subagent_models_for(category),
-        }
+        self.models.models_for(category)
     }
 
     /// The models in `category` this request may actually be sent to.
@@ -716,20 +679,6 @@ impl Driver {
             .ok_or_else(|| LibsyError::AlgorithmError {
                 message: format!("no models available for category {}", category.as_str()),
             })
-    }
-
-    /// A driver scoped to delegated sub-agent work: its categories are the
-    /// sub-agent's own, and the parent's are no longer reachable through it.
-    pub fn for_subagent(&self) -> Result<Self> {
-        if self.models.subagent.is_none() {
-            return Err(LibsyError::AlgorithmError {
-                message: "delegated work has no sub-agent models".to_string(),
-            });
-        }
-        Ok(Self {
-            scope: Scope::Subagent,
-            ..self.clone()
-        })
     }
 
     /// Emit the terminal step: [`Step::Done`] on `Ok`, or an `Err` stream
@@ -1284,7 +1233,6 @@ mod tests {
             (Category::Judge, target_set(&["judge"])),
         ]))
         .with_target_restriction()
-        .with_subagent(HashMap::from([(Category::Any, target_set(&["subagent"]))]))
     }
 
     #[tokio::test]
@@ -1374,7 +1322,6 @@ mod tests {
                 TargetProbe::Completion(&["allowed", "fallback"]),
                 &["allowed", "fallback"][..],
             ),
-            (TargetProbe::Completion(&["subagent"]), &["subagent"][..]),
         ] {
             let outcome = drive(
                 Arc::new(probe),

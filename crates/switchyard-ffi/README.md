@@ -10,13 +10,13 @@ NUL-terminated JSON strings. Ownership and concurrency rules are in
 | Function | Input |
 | --- | --- |
 | `sy_router_new` | `{algorithm, targets}`: an `AlgorithmSpec` and target-alias-to-model-ID map |
-| `sy_run_new` | `{request, models, subagent_models?, metadata?}` |
+| `sy_run_new` | `{request, models, metadata?}` |
 | `sy_run_respond` | `{response, served_model?}` or `{error}` |
 | `sy_decode_request`, `sy_decode_response` | `{format, body}` |
 | `sy_encode_request` | `{format, request, model}` |
 
 `request` and model responses use Switchyard's normalized protocol JSON.
-`models` and `subagent_models` map category names to ordered model-ID lists.
+`models` maps category names to ordered model-ID lists.
 Optional metadata fields are `session_id`, `agent_id`, `is_subagent`,
 `is_delegated_work`, and `session_final`.
 

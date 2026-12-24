@@ -39,11 +39,13 @@ the `classifier` Decision target using Luna. Serving endpoints are deployment-sp
 - A window of three recent tool results and the capable-first planning prompt.
 - No inner judge or handoff notes. The measured configuration used `fail_open = false`.
 
-The current default [Decision instructions](https://github.com/NVIDIA-NeMo/Switchyard/blob/5bde8855556c242d4a994b5d985a2d66947f7665/crates/libsy/src/algorithms/llm_class/decision.rs)
-and [Composite planning prompt](https://github.com/NVIDIA-NeMo/Switchyard/blob/5bde8855556c242d4a994b5d985a2d66947f7665/crates/switchyard-runner/src/algorithm.rs)
-match the saved recipe, with choice IDs renamed from `capable_first` and
-`efficient_first` to `capable` and `efficient`. The route file inherits those
-prompts. Interactive `user_turn` selection was not measured in these runs.
+The measured recipe used the [Decision instructions](https://github.com/NVIDIA-NeMo/Switchyard/blob/5bde8855556c242d4a994b5d985a2d66947f7665/crates/libsy/src/algorithms/llm_class/decision.rs)
+and Composite planning prompt at revision
+`5bde8855556c242d4a994b5d985a2d66947f7665`, with choice IDs renamed from
+`capable_first` and `efficient_first` to `capable` and `efficient`. The Composite
+algorithm and its planning prompt were later removed from the live routing code;
+this report is historical. Interactive `user_turn` selection was not measured in
+these runs.
 
 ## Cost accounting and coverage
 

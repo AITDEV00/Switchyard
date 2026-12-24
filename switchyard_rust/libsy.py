@@ -290,7 +290,6 @@ if TYPE_CHECKING:
             self,
             request: Mapping[str, object],
             models: Mapping[str, Sequence[str]],
-            subagent_models: Mapping[str, Sequence[str]] | None = None,
             headers: Mapping[str, str] | None = None,
         ) -> AsyncIterator[Step.CallModel | Step.CallDecision | Step.Done]: ...
 

@@ -20,7 +20,7 @@ try routing with your own models. It demonstrates libsy, protocol conversion, an
 configured execution. It is for local demos and personal use, not a supported
 production deployment or a service to scale.
 
-Use it with [Claude Code or Codex](graveyard/examples/claude/README.md),
+Use it with [Claude Code or Codex](../graveyard/examples/claude/README.md),
 [pi](integrations/pi.md), or [Oh My Pi](integrations/oh_my_pi.md).
 
 ## Explore

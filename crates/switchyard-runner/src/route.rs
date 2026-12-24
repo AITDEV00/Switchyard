@@ -21,10 +21,10 @@ use crate::eligibility::{EligibilityPolicy, has_target_requirements};
 
 /// Capabilities declared for one route.
 ///
-/// `GET /v1/models` includes `context_window`, `tool_calling`, and `vision` in each
-/// standard `data` entry, using `null` for unset values. It omits `reasoning`.
-/// The server rejects tool inputs, reasoning controls, or images when the
-/// corresponding declaration is explicitly `false` for the selected route.
+/// `GET /v1/models` includes `context_length` and a nested `capabilities` object
+/// with `tool_calling` and `vision` in each standard `data` entry, using `null`
+/// for unset values. The server rejects tool inputs, reasoning controls, or images
+/// when the corresponding declaration is explicitly `false` for the selected route.
 #[derive(Clone, Copy, Default)]
 pub struct ModelCapabilities {
     pub context_window: Option<u32>,
@@ -79,8 +79,6 @@ pub enum RunnerError {
         #[source]
         source: Option<Box<dyn Error + Send + Sync>>,
     },
-    #[error("unknown route model {0:?}")]
-    UnknownRouteModel(String),
     #[error("caller format is incompatible with {} credentials", .0.as_str())]
     IncompatibleCallerFormat(CallerAuthKind),
     #[error("route has no compatible target for the auxiliary operation")]

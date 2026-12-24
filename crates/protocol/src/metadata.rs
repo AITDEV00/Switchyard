@@ -232,7 +232,7 @@ impl Metadata {
         }
     }
 
-    /// Whether this request should be routed to the sub-agent target.
+    /// Whether this request represents delegated child-agent work.
     ///
     /// Returns `self.is_delegated_work`, which is computed in `parse_sub_agent`
     /// from raw harness signals only — independent of `agent_kind`, which may
@@ -275,7 +275,7 @@ fn parse_sub_agent(headers: &http::HeaderMap) -> (Option<String>, bool, bool) {
 
     let is_subagent = explicit.unwrap_or(claude_subagent || codex_child || harness_kind.is_some());
 
-    // An explicit false disables subagent routing. Otherwise, a supplied task kind must
+    // An explicit false disables delegated classification. Otherwise, a supplied task kind must
     // be in SUBAGENT_WORK_KINDS; child-thread headers cannot override it. Without a kind,
     // an explicit true or recognized child-thread headers indicate subagent work.
     let is_delegated_work = match (explicit, harness_kind.as_deref()) {

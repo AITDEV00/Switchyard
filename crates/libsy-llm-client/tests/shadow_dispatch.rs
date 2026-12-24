@@ -1042,6 +1042,7 @@ async fn shadow_retry_budget_is_enforced_by_transport() {
     assert_eq!(event["outcome"], "failed");
     assert_eq!(event["reason"], "upstream_status");
     assert_eq!(event["status_code"], 503);
+    assert_eq!(event["attempts"], 2);
 }
 
 struct CallOnlyClient;

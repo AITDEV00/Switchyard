@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use serde::Deserialize;
 
-use super::affinity::{has_new_user_turn, is_user_turn};
+use super::affinity::is_user_turn;
 use super::capacity;
 use super::prompts;
 use super::request_facts::RequestCapabilityFacts;
@@ -620,7 +620,7 @@ impl HandoffNoteConfig {
 
     /// The note for a turn routed to `tier` with picker `source`, or `None` when
     /// no note applies.
-    fn note_for(&self, tier: Tier, source: DecisionSource) -> Option<&str> {
+    pub(crate) fn note_for(&self, tier: Tier, source: DecisionSource) -> Option<&str> {
         match tier {
             // Escalation to the capable tier. When gated, only a signal-driven
             // escalation qualifies — never an ambiguous default, which would tell
@@ -652,7 +652,6 @@ pub struct StageClassifier {
     compaction_override: bool,
     capable_hold_turns: i64,
     efficient_hold_turns: Option<i64>,
-    pub(crate) reset_on_user_turn: bool,
     signals: ToolSignalProcessor,
     handoff_notes: Option<HandoffNoteConfig>,
 }
@@ -668,7 +667,6 @@ impl StageClassifier {
             compaction_override: true,
             capable_hold_turns: 2,
             efficient_hold_turns: None,
-            reset_on_user_turn: false,
             signals: ToolSignalProcessor::default(),
             handoff_notes: None,
         }
@@ -777,13 +775,6 @@ impl StageClassifier {
 impl Processor for StageClassifier {
     async fn process(&self, state: &mut State, event: Event<'_>) -> Result<()> {
         if let Event::Request { request, driver } = event {
-            if self.reset_on_user_turn && has_new_user_turn(&request.llm_request.messages) {
-                for key in [CAPABLE_HOLD_KEY, EFFICIENT_HOLD_KEY, PREVIOUS_TIER_KEY] {
-                    state.extra.remove(&Self::agent_key(request, key));
-                }
-                state.tool_signals = None;
-                return Ok(());
-            }
             let held = [CAPABLE_HOLD_KEY, EFFICIENT_HOLD_KEY].iter().any(|key| {
                 match state.extra.get(&Self::agent_key(request, key)) {
                     Some(StateValue::Bool(true)) => true,
@@ -793,10 +784,6 @@ impl Processor for StageClassifier {
             });
             if held {
                 state.tool_signals = None;
-                return Ok(());
-            }
-            if self.reset_on_user_turn {
-                state.tool_signals = Some(self.signals.for_user_turn(request));
                 return Ok(());
             }
             return self

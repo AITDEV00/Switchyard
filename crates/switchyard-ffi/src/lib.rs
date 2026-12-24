@@ -63,7 +63,6 @@ struct RouterConfig {
 struct RunInput {
     request: LlmRequest,
     models: ModelGroups,
-    subagent_models: Option<ModelGroups>,
     metadata: Option<RequestMetadata>,
 }
 
@@ -462,6 +461,11 @@ pub unsafe extern "C" fn sy_router_new(
         let out = unsafe { out.as_mut() }.ok_or("missing router output")?;
         *out = std::ptr::null_mut();
         let config: RouterConfig = unsafe { parse_json_input(config_json) }?;
+        for name in config.algorithm.callable_target_names() {
+            if !config.targets.contains_key(name) {
+                return Err(format!("route embedded references unknown target {name}").into());
+            }
+        }
         let algorithm = config.algorithm.build("embedded", &config.targets)?;
         let runtime = new_runtime()?;
         *out = Box::into_raw(Box::new(SyRouter {
@@ -547,10 +551,7 @@ pub unsafe extern "C" fn sy_run_new(
         let out = unsafe { out.as_mut() }.ok_or("missing run output")?;
         *out = std::ptr::null_mut();
         let input: RunInput = unsafe { parse_json_input(input_json) }?;
-        let mut models = RuntimeModels::new(parse_model_groups(input.models)?);
-        if let Some(subagent_models) = input.subagent_models {
-            models = models.with_subagent(parse_model_groups(subagent_models)?);
-        }
+        let models = RuntimeModels::new(parse_model_groups(input.models)?);
         let mut request = Request {
             llm_request: input.request,
             metadata: input.metadata.map(|metadata| Metadata {

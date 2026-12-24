@@ -25,7 +25,7 @@ use crate::algorithms::stage_cascade::plan::{
     StageTierPlan,
 };
 use crate::algorithms::util::affinity::ClassifyTrigger;
-use crate::algorithms::util::stage::PickerMode;
+use crate::algorithms::util::stage::{HandoffNoteConfig, PickerMode};
 use crate::core::algorithm::{Algorithm, Call, RuntimeModels};
 use crate::core::testing::reply;
 use crate::{DecisionChoice, LibsyError, Result, StageRouter};
@@ -118,6 +118,7 @@ fn runtime_models() -> HashMap<Category, Vec<ModelId>> {
 struct Recorder {
     model_calls: parking_lot::Mutex<Vec<String>>,
     decision_calls: parking_lot::Mutex<Vec<String>>,
+    requests: parking_lot::Mutex<Vec<Request>>,
     selection: parking_lot::Mutex<Option<String>>,
     citations: parking_lot::Mutex<Option<Vec<DecisionCitation>>>,
     probabilities: parking_lot::Mutex<Option<Vec<f64>>>,
@@ -143,9 +144,10 @@ impl Recorder {
 
     /// Serves the routed leaf the way a host does after routing: records
     /// the target and echoes it back as the answer.
-    fn serve_leaf(self: &Arc<Self>, target: ModelId, _request: Request) -> Response {
+    fn serve_leaf(self: &Arc<Self>, target: ModelId, request: Request) -> Response {
         let target = target.to_string();
         self.model_calls.lock().push(target.clone());
+        self.requests.lock().push(request);
         reply(target)
     }
 
@@ -401,6 +403,104 @@ async fn tool_signal_escalation_lands_on_capable_even_when_the_judge_prefers_rea
     assert!(recorder.decision_calls.lock().is_empty());
 }
 
+#[tokio::test]
+async fn a_hard_signal_from_capable_does_not_escalate_to_reasoner() {
+    let recorder = Arc::new(Recorder::default());
+    recorder.select(CAPABLE);
+    let algorithm = cascade();
+    let first = answer_target(
+        Arc::clone(&algorithm),
+        session_request("hunt a multi-file concurrency bug across the scheduler"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(first, CAPABLE);
+    let second = answer_target(algorithm, failing_tool_request(3), &recorder).await;
+    assert_eq!(
+        second, CAPABLE,
+        "hard signals must stay on the capable tier instead of climbing to reasoner"
+    );
+}
+
+#[tokio::test]
+async fn cascade_honors_compaction_override() -> Result<()> {
+    for enabled in [true, false] {
+        let mut config = cascade_config();
+        config.compaction_override = enabled;
+        let recorder = Arc::new(Recorder::default());
+        let mut request = session_request("continue the refactor");
+        request.llm_request.has_compaction = true;
+        let algorithm: Arc<dyn Algorithm> = Arc::new(StageCascade::new(config)?);
+        let selected = answer_target(algorithm, request, &recorder).await;
+        assert_eq!(
+            selected,
+            if enabled { CAPABLE } else { EFFICIENT },
+            "compaction_override={enabled}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cascade_honors_efficient_hold_turns() -> Result<()> {
+    let mut config = cascade_config();
+    config.capable_hold_turns = 0;
+    config.efficient_hold_turns = Some(2);
+    let algorithm: Arc<dyn Algorithm> = Arc::new(StageCascade::new(config)?);
+    let recorder = Arc::new(Recorder::default());
+
+    recorder.select(CAPABLE);
+    let first = answer_target(
+        Arc::clone(&algorithm),
+        session_request("hunt a multi-file concurrency bug across the scheduler"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(first, CAPABLE);
+
+    recorder.select(EFFICIENT);
+    let second = answer_target(
+        Arc::clone(&algorithm),
+        session_request("summarize the meeting notes"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(second, EFFICIENT);
+
+    recorder.select(CAPABLE);
+    let third = answer_target(
+        Arc::clone(&algorithm),
+        session_request("hunt a multi-file concurrency bug across the scheduler"),
+        &recorder,
+    )
+    .await;
+    assert_eq!(
+        third, EFFICIENT,
+        "the efficient hold must keep the de-escalated tier"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cascade_applies_prompts_and_handoff_notes() -> Result<()> {
+    let mut config = cascade_config();
+    config.capable_system_prompt = Some("CAPABLE PROMPT".into());
+    config.efficient_system_prompt = Some("EFFICIENT PROMPT".into());
+    config.handoff_notes = Some(HandoffNoteConfig::new("ESCALATION NOTE", None, true));
+    let recorder = Arc::new(Recorder::default());
+    let algorithm: Arc<dyn Algorithm> = Arc::new(StageCascade::new(config)?);
+    let selected = answer_target(algorithm, failing_tool_request(3), &recorder).await;
+    assert_eq!(selected, CAPABLE);
+    let requests = recorder.requests.lock();
+    let request = requests.last().ok_or_else(|| LibsyError::AlgorithmError {
+        message: "missing served request".into(),
+    })?;
+    let serialized = format!("{:?}", request.llm_request);
+    assert!(serialized.contains("CAPABLE PROMPT"), "{serialized}");
+    assert!(serialized.contains("ESCALATION NOTE"), "{serialized}");
+    Ok(())
+}
+
 // ── Classifier unavailable: stage_router parity ─────────────────────────────
 
 #[tokio::test]
@@ -473,6 +573,47 @@ fn a_cascade_with_a_binary_judge_is_rejected() {
             .contains("stage_cascade requires a decision judge with tier choices"),
         "{error}"
     );
+}
+
+#[test]
+fn a_cascade_judge_must_cover_every_plan_tier() {
+    let mut judge = tiered_judge();
+    judge.tiers.as_mut().expect("tiered judge").remove(REASONER);
+    let config = StageRouterConfig {
+        llm_fallback: Some(LlmFallback {
+            target: Some(target(JUDGE)),
+            config: TaskClassifierConfig {
+                judge: CapabilityJudgeConfig::Decision(judge),
+                fail_open: true,
+                classify_trigger: ClassifyTrigger::EveryRequest,
+                message_hash_fallback: false,
+                recent_turn_window: None,
+            },
+        }),
+        ..StageRouterConfig::new(PickerMode::EfficientFirst, 0.5)
+    };
+    let error = match StageCascade::new(config) {
+        Err(error) => error,
+        Ok(_) => panic!("the judge must cover the plan tiers"),
+    };
+    assert!(
+        error.to_string().contains("does not cover tier reasoner"),
+        "{error}"
+    );
+}
+
+#[test]
+fn cascade_validates_stage_settings() {
+    for mutate in [
+        Box::new(|config: &mut StageRouterConfig| config.confidence_threshold = 1.5)
+            as Box<dyn Fn(&mut StageRouterConfig)>,
+        Box::new(|config: &mut StageRouterConfig| config.capable_hold_turns = -2),
+        Box::new(|config: &mut StageRouterConfig| config.capable_first_threshold = -0.1),
+    ] {
+        let mut config = cascade_config();
+        mutate(&mut config);
+        assert!(StageCascade::new(config).is_err());
+    }
 }
 
 // ── Holds: a reasoner selection arms no tier hold ────────────────────────────
@@ -1393,6 +1534,20 @@ fn generic_hard_constraints_filter_tools_and_context_without_engine_changes() ->
     assert_eq!(
         plan.hard_rejection(&request, plan.tier("fast").unwrap()),
         Some(super::plan::HardRequirement::Tools)
+    );
+    assert!(
+        plan.unmet_requirements(&request).is_empty(),
+        "a requirement some tier satisfies is not unmet"
+    );
+    let mut all_tool_incapable = generic_tiers();
+    for tier in &mut all_tool_incapable {
+        tier.supports_tools = Some(false);
+    }
+    let constrained = StageCascadePlan::new(all_tool_incapable, Some("fast")).expect("valid plan");
+    assert!(
+        constrained
+            .unmet_requirements(&request)
+            .contains(&super::plan::HardRequirement::Tools)
     );
     let too_large = session_request(&"x".repeat(200));
     assert_eq!(

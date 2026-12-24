@@ -81,6 +81,14 @@ pub(crate) fn observe_client_call(result: Result<Response>) -> Result<Response> 
                     source: LlmClientError::Host { .. },
                     ..
                 } => record_host_error(&span),
+                LibsyError::ClientCall {
+                    source: LlmClientError::ContextWindowExceeded { model, .. },
+                    ..
+                } => record_client_error(
+                    &span,
+                    &error_type,
+                    &format_args!("context window exceeded for model {model:?}"),
+                ),
                 _ => record_client_error(&span, &error_type, &error),
             }
             Err(error)

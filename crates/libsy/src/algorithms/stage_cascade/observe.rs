@@ -13,6 +13,7 @@ use switchyard_protocol::Request;
 
 use super::ledger::OutcomeClass;
 use super::shadow::ShadowOutcome;
+use crate::algorithms::fall_through::caller_scope;
 use crate::algorithms::util::tool_signals::{FailingSet, SemanticActionSignals};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -346,10 +347,7 @@ impl ObservationEmitter {
                 .map(|value| self.reference(field, value))
                 .map_or(serde_json::Value::Null, serde_json::Value::String)
         };
-        let caller_scope = metadata
-            .and_then(|metadata| metadata.http_headers.as_ref())
-            .and_then(|headers| headers.get("x-switchyard-caller-scope"))
-            .and_then(|value| value.to_str().ok());
+        let caller_scope = caller_scope(request);
         serde_json::json!({
             "key_version": self.key_version,
             "caller_scope": ref_or_null("caller_scope", caller_scope),

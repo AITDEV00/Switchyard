@@ -382,19 +382,6 @@ func TestReplyAttributionAndMetadata(t *testing.T) {
 	if err != nil || len(outcome.SelectedModelIDs) != 1 || outcome.SelectedModelIDs[0] != "weak-model" || outcome.Response == nil {
 		t.Fatalf("outcome=%+v err=%v", outcome, err)
 	}
-	request = input()
-	request.SubagentModels = map[string][]string{}
-	request.Metadata = &RequestMetadata{IsSubagent: true, IsDelegatedWork: true}
-	encoded, err := json.Marshal(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var envelope struct {
-		SubagentModels map[string][]string `json:"subagent_models"`
-	}
-	if err := json.Unmarshal(encoded, &envelope); err != nil || envelope.SubagentModels == nil || len(envelope.SubagentModels) != 0 {
-		t.Fatalf("explicit empty child pool was lost: %s err=%v", encoded, err)
-	}
 	// Both agents need active holds so a final request tests cleanup of the sibling's hold.
 	plan := newRouter(t, `{"type":"stage_router","capable_target":"strong","efficient_target":"weak","picker":"capable_first","confidence_threshold":0,"efficient_hold_turns":-1}`)
 	for _, tc := range []struct {
